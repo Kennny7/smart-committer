@@ -1,17 +1,17 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
-PackageIdentifier: Kennny7.smart-committer
-PackageVersion: 0.2.0
+PackageIdentifier: Kennny7.SmartCommitter
+PackageVersion: 0.1.0
 PackageLocale: en-US
-Publisher: Kennny7
+Publisher: Kennny7 Microservices
 PublisherUrl: https://github.com/Kennny7
 PublisherSupportUrl: https://github.com/Kennny7/smart-committer/issues
-PackageName: smart-committer
+PackageName: Smart Committer
 PackageUrl: https://github.com/Kennny7/smart-committer
 License: MIT
 LicenseUrl: https://github.com/Kennny7/smart-committer/blob/main/LICENSE
-ShortDescription: Local LLM-powered Git commit automation microservice and CLI via Ollama.
+ShortDescription: AI-powered Git commit automation CLI and microservice supporting Ollama and OpenAI /v1 endpoints.
 Description: |
-  Smart Committer automates git commits using local Ollama LLMs.
+  Smart Committer automates git commits using local Ollama or OpenAI-compatible (/v1) LLMs.
   Supports granular single-file commits, atomic batch commits, and directory-grouped commits,
   with built-in credential detection and REST microservice daemon.
 Moniker: smart-committer
@@ -19,16 +19,15 @@ Tags:
   - git
   - commit
   - ollama
+  - openai
   - llm
   - automation
   - microservice
-ReleaseDate: 2026-11-07
+ReleaseDate: 2026-12-14
 Installers:
   - Architecture: x64
-    InstallerType: portable
-    InstallerUrl: https://github.com/Kennny7/smart-committer/releases/download/v0.2.0/smart-committer-windows-amd64.exe
+    InstallerType: inno
+    InstallerUrl: https://github.com/Kennny7/smart-committer/releases/download/v0.1.0/SmartCommitter-Setup-v0.1.0.exe
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000 # Update with sha256 after release
-    Commands:
-      - smart-committer
 ManifestType: singleton
 ManifestVersion: 1.6.0
