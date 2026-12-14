@@ -1,4 +1,3 @@
-import pytest
 from smart_committer.file_filter import FileFilter
 
 
