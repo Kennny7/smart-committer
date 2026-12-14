@@ -1,5 +1,5 @@
-from smart_committer.models import ChangeType, FileChange
 from smart_committer.git_service import GitService
+from smart_committer.models import ChangeType, FileChange
 
 
 def test_apply_tree_depth_default_unlimited():
