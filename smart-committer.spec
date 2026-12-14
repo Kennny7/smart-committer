@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import os
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 block_cipher = None
@@ -17,6 +18,8 @@ hidden_imports = [
     "smart_committer.secret_scanner",
     "smart_committer.server",
     "smart_committer.utils",
+    "httpx",
+    "ollama",
     "fastapi",
     "uvicorn",
     "uvicorn.logging",
@@ -38,6 +41,7 @@ hidden_imports += collect_submodules("uvicorn")
 hidden_imports += collect_submodules("fastapi")
 
 datas = collect_data_files("smart_committer")
+icon_path = "assets/smart-committer-icon.ico" if os.path.exists("assets/smart-committer-icon.ico") else None
 
 a = Analysis(
     ["src/smart_committer/__main__.py"],
@@ -77,4 +81,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=icon_path,
 )
