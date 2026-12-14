@@ -70,6 +70,7 @@ def _build_llm_service(cfg: Config, style: CommitStyle) -> OllamaService:
         api_key=cfg.llm_api_key,
         timeout=cfg.llm_timeout,
         max_tokens=cfg.llm_max_tokens,
+        reasoning_effort=cfg.llm_reasoning_effort,
     )
 
 
