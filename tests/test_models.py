@@ -1,5 +1,5 @@
-from smart_committer.models import ChangeType, CommitMode, CommitStyle, FileChange
 from smart_committer.git_service import GitService
+from smart_committer.models import ChangeType, CommitMode, CommitStyle, FileChange
 
 
 def test_models_enum():
