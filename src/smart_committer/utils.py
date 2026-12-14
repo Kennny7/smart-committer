@@ -1,4 +1,3 @@
-from pathlib import Path
 from .git_service import GitService
 from .models import ChangeType, FileChange
 
