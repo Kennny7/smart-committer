@@ -27,4 +27,6 @@ Thumbs.db
 # Private publisher & monetization guide (confidential to repository owner)
 DISTRIBUTION_AND_MONETIZATION.md
 PRIVATE_GUIDE.md
+PRIVATE_*.md
+docs/PRIVATE_*.md
 RELEASE_SECRETS.env
