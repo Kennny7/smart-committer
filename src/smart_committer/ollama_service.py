@@ -2,6 +2,7 @@ import re
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
@@ -13,44 +14,51 @@ from .models import ChangeType, CommitGroup, CommitStyle, FileChange
 
 logger = get_logger(__name__)
 
-_PROMPT_SINGLE_CONVENTIONAL = """You are a senior engineer writing a single-line git commit message.
+_PROMPT_SINGLE_CONVENTIONAL = """You are a senior engineer writing a git commit message for a single file change.
 
-File: {path}
+File: {path} (filename: {filename})
 Change type: {change_type}
 {context}
 
 Strict rules:
-- Output ONLY the complete commit message. No quotes, no markdown, no conversational text.
-- Format: <type>(<scope>): <short description>
+- Summarize WHAT actually changed and WHY based on the diff or content (added functions, bug fixes, config options, CI steps, tests, dependencies, etc.).
+- NEVER write generic messages like "update {filename}" or include the full file path in the commit message.
+- Format: <type>(<scope>): <concise description of the change>
 - Allowed types: feat, fix, docs, style, refactor, test, chore, build, ci, perf
+- Keep <scope> short (e.g. module, folder, or component name, not a directory path).
 - Keep it concise (ideally <= 72 characters) on ONE complete line; never end mid-word or mid-sentence.
+- Output ONLY the commit message. No quotes, no markdown, no conversational text.
 
 Commit message:"""
 
 _PROMPT_SINGLE_SIMPLE = """You are a software engineer writing a clean, direct, imperative git commit message.
 
-File: {path}
+File: {path} (filename: {filename})
 Change type: {change_type}
 {context}
 
 Strict rules:
-- Output ONLY the complete commit message. No quotes, no markdown, no explanation.
-- Start with an imperative verb (e.g. Add, Fix, Update, Remove, Refactor).
+- Summarize WHAT actually changed based on the diff or content.
+- NEVER write generic messages like "Update {filename}" or repeat the full file path.
+- Start with an imperative verb (e.g. Add, Fix, Configure, Refactor, Remove).
 - Keep it concise (ideally <= 72 characters) on ONE complete line; never end mid-word or mid-sentence.
+- Output ONLY the commit message. No quotes, no markdown, no explanation.
 
 Commit message:"""
 
 _PROMPT_SINGLE_GITMOJI = """You are a developer writing a git commit message with text tags.
 
-File: {path}
+File: {path} (filename: {filename})
 Change type: {change_type}
 {context}
 
 Strict rules:
-- Output ONLY the complete commit message. No quotes, no markdown.
-- Format: [<TAG>] <short description>
+- Summarize WHAT actually changed based on the diff or content.
+- NEVER write generic messages like "update {filename}" or repeat the full file path.
+- Format: [<TAG>] <concise description of the change>
 - Allowed tags: [FEAT], [FIX], [DOCS], [STYLE], [REFACTOR], [TEST], [CHORE], [PERF], [BUILD], [CI]
 - Keep it concise (ideally <= 72 characters) on ONE complete line; never end mid-word or mid-sentence.
+- Output ONLY the commit message. No quotes, no markdown.
 
 Commit message:"""
 
@@ -60,6 +68,7 @@ Summary of changes:
 {context}
 
 Strict rules:
+- Summarize the actual features, fixes, or refactors shown in the diffs.
 - Output ONLY the complete commit message. No quotes, no markdown, no preamble.
 - Line 1: <type>(<scope>): <high-level summary> (concise, complete sentence)
 - Allowed types: feat, fix, docs, style, refactor, test, chore, build, ci, perf
@@ -72,6 +81,13 @@ _FALLBACK_TYPES = {
     ChangeType.MODIFIED: "chore",
     ChangeType.DELETED: "chore",
     ChangeType.RENAMED: "refactor",
+}
+
+_FALLBACK_VERBS = {
+    ChangeType.ADDED: "add",
+    ChangeType.MODIFIED: "update",
+    ChangeType.DELETED: "remove",
+    ChangeType.RENAMED: "rename",
 }
 
 _THINK_TAG_RE = re.compile(
@@ -103,6 +119,7 @@ class OllamaService:
         api_key: str = "",
         timeout: float = 120.0,
         max_tokens: int = 512,
+        reasoning_effort: str = "none",
     ):
         self.model = model.strip()
         self.host = host.strip()
@@ -110,8 +127,10 @@ class OllamaService:
         self.api_key = api_key.strip()
         self.timeout = timeout
         self.max_tokens = max_tokens
+        self.reasoning_effort = (reasoning_effort or "").strip().lower()
         self.provider = resolve_provider(self.host, provider, self.api_key)
         self._thread_local = threading.local()
+        self._reasoning_effort_supported = True
 
         if self.provider == "ollama":
             self._default_ollama_client = ollama.Client(host=self.host, timeout=self.timeout)
@@ -178,7 +197,7 @@ class OllamaService:
             raise RuntimeError(f"Cannot reach Ollama at {clean_host}: {e}") from e
         return [m.get("name") or m.get("model", "") for m in data.get("models", [])]
 
-    def _generate_raw(self, prompt: str, max_tokens: int, stop: list[str]) -> str:
+    def _generate_raw(self, prompt: str, max_tokens: int, stop: list[str] | None = None) -> str:
         if self.provider == "openai":
             base_url = _normalize_openai_base(self.host)
             url = f"{base_url}/chat/completions"
@@ -189,7 +208,7 @@ class OllamaService:
             if self.api_key:
                 headers["Authorization"] = f"Bearer {self.api_key}"
 
-            payload = {
+            payload: dict[str, object] = {
                 "model": self.model,
                 "messages": [
                     {
@@ -203,10 +222,24 @@ class OllamaService:
                 ],
                 "temperature": 0.2,
                 "max_tokens": max_tokens,
-                "stop": stop,
             }
+            if stop:
+                payload["stop"] = stop
+            if (
+                self._reasoning_effort_supported
+                and self.reasoning_effort
+                and self.reasoning_effort != "auto"
+            ):
+                payload["reasoning_effort"] = self.reasoning_effort
+
             client = self._get_http_client()
             resp = client.post(url, json=payload, headers=headers)
+            if resp.status_code in (400, 422) and "reasoning_effort" in payload:
+                # Retry cleanly if server rejects reasoning_effort parameter
+                self._reasoning_effort_supported = False
+                retry_payload = {k: v for k, v in payload.items() if k != "reasoning_effort"}
+                resp = client.post(url, json=retry_payload, headers=headers)
+
             resp.raise_for_status()
             data = resp.json()
             choices = data.get("choices") or []
@@ -216,19 +249,33 @@ class OllamaService:
             content = message.get("content")
             if isinstance(content, str) and content.strip():
                 return content
-            # Some OpenAI-compatible servers return text directly on choice
+
+            # If reasoning consumed max_tokens without emitting content, retry with larger budget
+            if message.get("reasoning_content") and max_tokens < 1024:
+                payload.pop("reasoning_effort", None)
+                payload["max_tokens"] = 1024
+                retry_resp = client.post(url, json=payload, headers=headers)
+                retry_resp.raise_for_status()
+                retry_choices = retry_resp.json().get("choices") or []
+                if retry_choices:
+                    retry_content = (retry_choices[0].get("message") or {}).get("content")
+                    if isinstance(retry_content, str) and retry_content.strip():
+                        return retry_content
+
             text = choices[0].get("text")
             return text if isinstance(text, str) else ""
 
         client = self._get_ollama_client()
+        options: dict[str, object] = {
+            "temperature": 0.2,
+            "num_predict": max_tokens,
+        }
+        if stop:
+            options["stop"] = stop
         resp = client.generate(
             model=self.model,
             prompt=prompt,
-            options={
-                "temperature": 0.2,
-                "num_predict": max_tokens,
-                "stop": stop,
-            },
+            options=options,
         )
         raw = (
             resp["response"]
@@ -257,7 +304,7 @@ class OllamaService:
 
         if len(filtered_lines) > 1:
             body_lines = [
-                line.strip('`')
+                line.strip("`")
                 for line in filtered_lines[1:]
                 if line.strip()
             ]
@@ -282,7 +329,7 @@ class OllamaService:
 
     def generate_message(self, change: FileChange) -> str:
         context = (
-            f"Content preview:\n{change.content_preview}"
+            f"Diff / content preview:\n{change.content_preview}"
             if change.content_preview
             else ""
         )
@@ -294,17 +341,20 @@ class OllamaService:
         else:
             template = _PROMPT_SINGLE_CONVENTIONAL
 
+        filename = Path(change.path).name or change.path
         prompt = template.format(
             path=change.path,
+            filename=filename,
             change_type=change.change_type.value,
             context=context,
         )
 
         try:
+            # Never pass "\n\n" in stop sequences: thinking models emit "\n\n" inside reasoning blocks
             raw = self._generate_raw(
                 prompt,
-                max_tokens=max(self.max_tokens, 256),
-                stop=["\n\n", "```"],
+                max_tokens=max(self.max_tokens, 512),
+                stop=["```"],
             )
         except Exception as e:
             logger.warning("LLM call failed for %s: %s", change.path, e)
@@ -312,6 +362,7 @@ class OllamaService:
 
         msg = self._clean_message(raw)
         if not msg:
+            logger.warning("LLM returned empty commit message for %s; using fallback", change.path)
             return self._fallback(change)
         return msg
 
@@ -320,12 +371,13 @@ class OllamaService:
         try:
             raw = self._generate_raw(
                 prompt,
-                max_tokens=max(self.max_tokens, 512),
+                max_tokens=max(self.max_tokens, 768),
                 stop=["```"],
             )
             msg = self._clean_message(raw)
             if msg:
                 return msg
+            logger.warning("LLM returned empty batch commit message; using fallback")
         except Exception as e:
             logger.warning("LLM batch generation failed: %s", e)
 
@@ -339,6 +391,7 @@ class OllamaService:
             + "\n".join(f"- {f.path}" for f in group.files[:15])
             + f"\n\nContext preview:\n{preview}\n\n"
             + "Strict rules:\n"
+            + "- Summarize WHAT changed in these files.\n"
             + f"- Format: <type>({group.scope}): <short description>\n"
             + "- Allowed types: feat, fix, docs, style, refactor, test, chore, perf\n"
             + "- Keep it concise (ideally <= 72 characters) on one complete line; never end mid-word.\n"
@@ -347,12 +400,13 @@ class OllamaService:
         try:
             raw = self._generate_raw(
                 prompt,
-                max_tokens=max(self.max_tokens, 256),
-                stop=["\n\n", "```"],
+                max_tokens=max(self.max_tokens, 512),
+                stop=["```"],
             )
             msg = self._clean_message(raw)
             if msg:
                 return msg
+            logger.warning("LLM returned empty group message for %s; using fallback", group.scope)
         except Exception as e:
             logger.warning("LLM group generation failed for %s: %s", group.scope, e)
 
@@ -415,11 +469,13 @@ class OllamaService:
 
     def _fallback(self, change: FileChange) -> str:
         prefix = _FALLBACK_TYPES.get(change.change_type, "chore")
+        verb = _FALLBACK_VERBS.get(change.change_type, "update")
+        name = Path(change.path).name or change.path
         if self.style == CommitStyle.GITMOJI:
-            return f"[{prefix.upper()}] update {change.path}"
+            return f"[{prefix.upper()}] {verb} {name}"
         if self.style == CommitStyle.SIMPLE:
-            return f"Update {change.path}"
-        return f"{prefix}: update {change.path}"
+            return f"{verb.capitalize()} {name}"
+        return f"{prefix}: {verb} {name}"
 
 
 LLMService = OllamaService
