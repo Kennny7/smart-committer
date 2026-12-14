@@ -10,9 +10,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="smart-committer",
         description=(
-            "Commit git files with AI-generated commit messages via local Ollama LLMs. "
-            "Supports single-file, batch, and grouped commits, with built-in secret scanning "
-            "and REST microservice API."
+            "Commit git files with AI-generated commit messages via Ollama or any "
+            "OpenAI-compatible (/v1) LLM endpoint. Alias: smc. Supports single-file, "
+            "batch, and grouped commits, secret scanning, and REST microservice API."
         ),
     )
 
@@ -47,29 +47,55 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Install or uninstall prepare-commit-msg hook.",
     )
     hook_parser.add_argument(
-        "-p", "--path", help="Target git repository path (default: current directory)."
+        "-p", "--path", help="Target git repository path ('.' or omit for current directory)."
     )
 
     # Subcommand: models
     models_parser = subparsers.add_parser(
         "models",
-        help="List available models in the target Ollama instance.",
+        help="List available models from the configured LLM endpoint.",
     )
     models_parser.add_argument(
-        "--ollama-host", help="Ollama HTTP host (default: http://localhost:11434)."
+        "--base-url",
+        "--ollama-host",
+        dest="base_url",
+        help="LLM endpoint URL (e.g. http://localhost:11434 or http://host:8080/v1).",
+    )
+    models_parser.add_argument(
+        "--provider",
+        choices=["auto", "ollama", "openai"],
+        help="LLM API provider (auto, ollama, or openai for /v1 endpoints).",
+    )
+    models_parser.add_argument(
+        "--api-key",
+        help="Optional API key / Bearer token for OpenAI-compatible endpoints.",
     )
 
     # Main CLI arguments (also applied if no subcommand given)
     parser.add_argument(
-        "-p", "--path", help="Project repository path (default: current working directory)."
+        "-p",
+        "--path",
+        help="Project repository path (use '.' or omit for current working directory).",
     )
     parser.add_argument(
         "-m",
         "--model",
-        help="Ollama model name (default from OLLAMA_MODEL, e.g. qwen2.5:7b).",
+        help="LLM model name (default from LLM_MODEL / OLLAMA_MODEL, e.g. qwen2.5:7b).",
     )
     parser.add_argument(
-        "--ollama-host", help="Ollama HTTP host (default http://localhost:11434)."
+        "--base-url",
+        "--ollama-host",
+        dest="base_url",
+        help="LLM endpoint URL (e.g. http://localhost:11434 or http://host:8080/v1).",
+    )
+    parser.add_argument(
+        "--provider",
+        choices=["auto", "ollama", "openai"],
+        help="LLM API provider (auto detects /v1 endpoints as openai).",
+    )
+    parser.add_argument(
+        "--api-key",
+        help="Optional API key / Bearer token for OpenAI-compatible endpoints.",
     )
     parser.add_argument(
         "--mode",
@@ -97,7 +123,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--concurrency",
         type=int,
         default=4,
-        help="Number of concurrent worker threads for querying Ollama (default: 4).",
+        help="Number of concurrent worker threads for LLM generation (default: 4).",
     )
     parser.add_argument(
         "--tree-depth",
