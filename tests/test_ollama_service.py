@@ -10,15 +10,18 @@ def test_ollama_fallback():
     service = OllamaService("test-model", "http://localhost:11434", CommitStyle.CONVENTIONAL)
     change = FileChange(path="src/utils.py", status="M", change_type=ChangeType.MODIFIED)
     msg = service._fallback(change)
-    assert msg.startswith("chore: update src/utils.py")
+    assert msg == "chore: update utils.py"
 
     service_simple = OllamaService("test-model", "http://localhost:11434", CommitStyle.SIMPLE)
     msg_simple = service_simple._fallback(change)
-    assert msg_simple.startswith("Update src/utils.py")
+    assert msg_simple == "Update utils.py"
 
     service_gitmoji = OllamaService("test-model", "http://localhost:11434", CommitStyle.GITMOJI)
     msg_gitmoji = service_gitmoji._fallback(change)
-    assert msg_gitmoji.startswith("[CHORE] update src/utils.py")
+    assert msg_gitmoji == "[CHORE] update utils.py"
+
+    added = FileChange(path="a/b/new_mod.py", status="??", change_type=ChangeType.ADDED)
+    assert service._fallback(added) == "feat: add new_mod.py"
 
 
 def test_clean_message_preserves_complete_sentences():
@@ -129,3 +132,32 @@ def test_config_legacy_ollama_v1_env(monkeypatch):
     assert cfg.llm_base_url == "http://10.210.8.154:8080/v1"
     assert cfg.llm_model == "Gemma-4-26B-A4B"
     assert cfg.resolved_provider == "openai"
+
+
+def test_openai_retries_without_reasoning_effort_on_400():
+    bad_resp = MagicMock(status_code=400)
+    ok_resp = MagicMock(status_code=200)
+    ok_resp.json.return_value = {
+        "choices": [{"message": {"content": "fix(auth): validate refresh token expiry"}}]
+    }
+    ok_resp.raise_for_status.return_value = None
+
+    service = OllamaService("some-model", "http://10.210.8.154:8080/v1", reasoning_effort="none")
+    mock_client = MagicMock()
+    mock_client.post.side_effect = [bad_resp, ok_resp]
+    service._thread_local.http_client = mock_client
+
+    change = FileChange(
+        path="src/auth.py",
+        status="M",
+        change_type=ChangeType.MODIFIED,
+        content_preview="+ check_expiry()",
+    )
+    msg = service.generate_message(change)
+    assert msg == "fix(auth): validate refresh token expiry"
+    assert not service._reasoning_effort_supported
+    first_payload = mock_client.post.call_args_list[0].kwargs["json"]
+    second_payload = mock_client.post.call_args_list[1].kwargs["json"]
+    assert first_payload["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in second_payload
+    assert "\n\n" not in first_payload.get("stop", [])
