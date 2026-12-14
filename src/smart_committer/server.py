@@ -1,6 +1,5 @@
-import os
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -17,12 +16,25 @@ from .utils import build_batch_preview, build_content_preview
 logger = get_logger(__name__)
 
 try:
-    from fastapi import FastAPI, HTTPException, Query
-    from fastapi.middleware.cors import CORSMiddleware
     import uvicorn
+    from fastapi import FastAPI, HTTPException
+    from fastapi.middleware.cors import CORSMiddleware
+
     FASTAPI_AVAILABLE = True
 except ImportError:
     FASTAPI_AVAILABLE = False
+
+
+def _make_llm(cfg: Config, style: CommitStyle) -> OllamaService:
+    return OllamaService(
+        model=cfg.llm_model,
+        host=cfg.llm_base_url,
+        style=style,
+        provider=cfg.llm_provider,
+        api_key=cfg.llm_api_key,
+        timeout=cfg.llm_timeout,
+        max_tokens=cfg.llm_max_tokens,
+    )
 
 
 def create_app() -> Any:
@@ -31,7 +43,10 @@ def create_app() -> Any:
 
     app = FastAPI(
         title="Smart Committer Microservice",
-        description="Local LLM-powered Git commit generator and microservice daemon via Ollama.",
+        description=(
+            "AI-powered Git commit generator and microservice daemon supporting Ollama "
+            "and OpenAI-compatible (/v1) LLM endpoints."
+        ),
         version=__version__,
         docs_url="/docs",
         redoc_url="/redoc",
@@ -48,51 +63,52 @@ def create_app() -> Any:
     class HealthResponse(BaseModel):
         status: str
         version: str
+        llm_provider: str
         ollama_host: str
         ollama_model: str
         ollama_reachable: bool
-        available_models: List[str]
+        available_models: list[str]
 
     class StatusRequest(BaseModel):
         repo_path: str = "."
         tree_depth: int = 0
-        include: List[str] = Field(default_factory=list)
-        exclude: List[str] = Field(default_factory=list)
-        force_include: List[str] = Field(default_factory=list)
+        include: list[str] = Field(default_factory=list)
+        exclude: list[str] = Field(default_factory=list)
+        force_include: list[str] = Field(default_factory=list)
 
     class FileItem(BaseModel):
         path: str
         status: str
         change_type: str
-        original_path: Optional[str] = None
-        security_warnings: List[str] = Field(default_factory=list)
+        original_path: str | None = None
+        security_warnings: list[str] = Field(default_factory=list)
 
     class StatusResponse(BaseModel):
         repo_root: str
         branch: str
         has_remote: bool
         total_files: int
-        files: List[FileItem]
+        files: list[FileItem]
 
     class PreviewRequest(BaseModel):
         repo_path: str = "."
         mode: str = "single"  # single, all, grouped
         style: str = "conventional"
         tree_depth: int = 0
-        include: List[str] = Field(default_factory=list)
-        exclude: List[str] = Field(default_factory=list)
-        force_include: List[str] = Field(default_factory=list)
-        limit: Optional[int] = None
+        include: list[str] = Field(default_factory=list)
+        exclude: list[str] = Field(default_factory=list)
+        force_include: list[str] = Field(default_factory=list)
+        limit: int | None = None
 
     class CommitRequest(BaseModel):
         repo_path: str = "."
         mode: str = "single"  # single, all, grouped
         style: str = "conventional"
         tree_depth: int = 0
-        include: List[str] = Field(default_factory=list)
-        exclude: List[str] = Field(default_factory=list)
-        force_include: List[str] = Field(default_factory=list)
-        limit: Optional[int] = None
+        include: list[str] = Field(default_factory=list)
+        exclude: list[str] = Field(default_factory=list)
+        force_include: list[str] = Field(default_factory=list)
+        limit: int | None = None
         push: bool = False
         signoff: bool = False
         skip_secret_scan: bool = False
@@ -100,23 +116,29 @@ def create_app() -> Any:
     class GenerateTextRequest(BaseModel):
         diff_text: str
         style: str = "conventional"
-        scope_hint: Optional[str] = None
+        scope_hint: str | None = None
 
     @app.get("/api/v1/health", response_model=HealthResponse)
     def health_check():
         cfg = Config()
         reachable = True
-        models = []
+        models: list[str] = []
         try:
-            models = OllamaService.health_check(cfg.ollama_host)
+            models = OllamaService.health_check(
+                cfg.llm_base_url,
+                provider=cfg.llm_provider,
+                api_key=cfg.llm_api_key,
+                timeout=cfg.llm_timeout,
+            )
         except Exception:
             reachable = False
 
         return HealthResponse(
             status="ok",
             version=__version__,
-            ollama_host=cfg.ollama_host,
-            ollama_model=cfg.ollama_model,
+            llm_provider=cfg.resolved_provider,
+            ollama_host=cfg.llm_base_url,
+            ollama_model=cfg.llm_model,
             ollama_reachable=reachable,
             available_models=models,
         )
@@ -125,8 +147,17 @@ def create_app() -> Any:
     def list_models():
         cfg = Config()
         try:
-            models = OllamaService.health_check(cfg.ollama_host)
-            return {"models": models, "active": cfg.ollama_model}
+            models = OllamaService.health_check(
+                cfg.llm_base_url,
+                provider=cfg.llm_provider,
+                api_key=cfg.llm_api_key,
+                timeout=cfg.llm_timeout,
+            )
+            return {
+                "provider": cfg.resolved_provider,
+                "models": models,
+                "active": cfg.llm_model,
+            }
         except Exception as e:
             raise HTTPException(status_code=503, detail=str(e))
 
@@ -139,26 +170,28 @@ def create_app() -> Any:
             raise HTTPException(status_code=400, detail=f"Not a git repository: {repo_path}")
         return git
 
-    def _get_candidates(git: GitService, req) -> List[FileChange]:
+    def _get_candidates(git: GitService, req) -> list[FileChange]:
         status_entries = git.get_status()
         ff = FileFilter(
             includes=req.include,
             excludes=req.exclude,
             force_includes=req.force_include,
         )
-        candidates: List[FileChange] = []
+        candidates: list[FileChange] = []
         for xy, path, orig in status_entries:
             if not ff.is_allowed(path):
                 continue
 
             change_type = (
-                ChangeType.ADDED if xy == "??" or "A" in xy
-                else ChangeType.RENAMED if "R" in xy
-                else ChangeType.DELETED if "D" in xy
+                ChangeType.ADDED
+                if xy == "??" or "A" in xy
+                else ChangeType.RENAMED
+                if "R" in xy
+                else ChangeType.DELETED
+                if "D" in xy
                 else ChangeType.MODIFIED
             )
 
-            # Security scan
             warnings = []
             if SecretScanner.is_sensitive_filename(path):
                 warnings.append(f"Sensitive filename pattern detected: {path}")
@@ -211,18 +244,14 @@ def create_app() -> Any:
         if not candidates:
             return {"mode": req.mode, "candidates": [], "message": "No eligible changes"}
 
-        ollama = OllamaService(
-            model=cfg.ollama_model,
-            host=cfg.ollama_host,
-            style=CommitStyle(req.style),
-        )
+        llm = _make_llm(cfg, CommitStyle(req.style))
 
         mode = req.mode.lower()
         if mode == CommitMode.ALL.value:
             for c in candidates:
                 c.content_preview = build_content_preview(git, c, cfg.max_file_preview)
             batch_preview = build_batch_preview(git, candidates, 3000)
-            msg = ollama.generate_batch_message(batch_preview)
+            msg = llm.generate_batch_message(batch_preview)
             return {
                 "mode": "all",
                 "total_files": len(candidates),
@@ -237,21 +266,26 @@ def create_app() -> Any:
                 for c in g.files:
                     c.content_preview = build_content_preview(git, c, cfg.max_file_preview)
                 preview = build_batch_preview(git, g.files, 2000)
-                msg = ollama.generate_group_message(g, preview)
-                group_results.append({
-                    "group": g.name,
-                    "scope": g.scope,
-                    "count": len(g.files),
-                    "files": [f.path for f in g.files],
-                    "generated_message": msg,
-                })
+                msg = llm.generate_group_message(g, preview)
+                group_results.append(
+                    {
+                        "group": g.name,
+                        "scope": g.scope,
+                        "count": len(g.files),
+                        "files": [f.path for f in g.files],
+                        "generated_message": msg,
+                    }
+                )
             return {"mode": "grouped", "groups": group_results}
 
         else:
-            # Single mode
-            for c in candidates:
-                c.content_preview = build_content_preview(git, c, cfg.max_file_preview)
-            ollama.generate_parallel(candidates, max_workers=cfg.concurrency)
+            llm.generate_parallel(
+                candidates,
+                max_workers=cfg.concurrency,
+                prepare_change=lambda c: setattr(
+                    c, "content_preview", build_content_preview(git, c, cfg.max_file_preview)
+                ),
+            )
             return {
                 "mode": "single",
                 "total_files": len(candidates),
@@ -293,11 +327,7 @@ def create_app() -> Any:
                         detail=f"Blocked commit: secret found in {c.path}: {findings[0].description}",
                     )
 
-        ollama = OllamaService(
-            model=cfg.ollama_model,
-            host=cfg.ollama_host,
-            style=CommitStyle(req.style),
-        )
+        llm = _make_llm(cfg, CommitStyle(req.style))
 
         results = []
         mode = req.mode.lower()
@@ -306,17 +336,19 @@ def create_app() -> Any:
             for c in candidates:
                 c.content_preview = build_content_preview(git, c, cfg.max_file_preview)
             batch_preview = build_batch_preview(git, candidates, 3000)
-            msg = ollama.generate_batch_message(batch_preview)
+            msg = llm.generate_batch_message(batch_preview)
             paths = [c.path for c in candidates]
             try:
                 git.stage_multiple(paths)
                 commit_hash = git.commit(msg, signoff=req.signoff)
-                results.append({
-                    "files": paths,
-                    "message": msg,
-                    "commit_hash": commit_hash,
-                    "status": "success",
-                })
+                results.append(
+                    {
+                        "files": paths,
+                        "message": msg,
+                        "commit_hash": commit_hash,
+                        "status": "success",
+                    }
+                )
             except GitError as e:
                 raise HTTPException(status_code=500, detail=f"Git commit failed: {e}")
 
@@ -326,50 +358,61 @@ def create_app() -> Any:
                 for c in g.files:
                     c.content_preview = build_content_preview(git, c, cfg.max_file_preview)
                 preview = build_batch_preview(git, g.files, 2000)
-                msg = ollama.generate_group_message(g, preview)
+                msg = llm.generate_group_message(g, preview)
                 paths = [f.path for f in g.files]
                 try:
                     git.stage_multiple(paths)
                     commit_hash = git.commit(msg, signoff=req.signoff)
-                    results.append({
-                        "group": g.scope,
-                        "files": paths,
-                        "message": msg,
-                        "commit_hash": commit_hash,
-                        "status": "success",
-                    })
+                    results.append(
+                        {
+                            "group": g.scope,
+                            "files": paths,
+                            "message": msg,
+                            "commit_hash": commit_hash,
+                            "status": "success",
+                        }
+                    )
                 except GitError as e:
-                    results.append({
-                        "group": g.scope,
-                        "files": paths,
-                        "message": msg,
-                        "error": str(e),
-                        "status": "failed",
-                    })
+                    results.append(
+                        {
+                            "group": g.scope,
+                            "files": paths,
+                            "message": msg,
+                            "error": str(e),
+                            "status": "failed",
+                        }
+                    )
 
         else:
-            # Single mode
-            for c in candidates:
-                c.content_preview = build_content_preview(git, c, cfg.max_file_preview)
-            ollama.generate_parallel(candidates, max_workers=cfg.concurrency)
+            llm.generate_parallel(
+                candidates,
+                max_workers=cfg.concurrency,
+                prepare_change=lambda c: setattr(
+                    c, "content_preview", build_content_preview(git, c, cfg.max_file_preview)
+                ),
+            )
             for c in candidates:
                 msg = c.suggested_message or f"chore: update {c.path}"
                 try:
                     git.stage(c.path, c.original_path)
                     commit_hash = git.commit(msg, signoff=req.signoff)
-                    results.append({
-                        "file": c.path,
-                        "message": msg,
-                        "commit_hash": commit_hash,
-                        "status": "success",
-                    })
+                    results.append(
+                        {
+                            "file": c.path,
+                            "message": msg,
+                            "commit_hash": commit_hash,
+                            "status": "success",
+                        }
+                    )
                 except GitError as e:
-                    results.append({
-                        "file": c.path,
-                        "message": msg,
-                        "error": str(e),
-                        "status": "failed",
-                    })
+                    results.append(
+                        {
+                            "file": c.path,
+                            "message": msg,
+                            "error": str(e),
+                            "status": "failed",
+                        }
+                    )
 
         push_status = None
         if req.push and git.has_remote():
@@ -389,12 +432,8 @@ def create_app() -> Any:
     @app.post("/api/v1/generate")
     def generate_message_from_diff(req: GenerateTextRequest):
         cfg = Config()
-        ollama = OllamaService(
-            model=cfg.ollama_model,
-            host=cfg.ollama_host,
-            style=CommitStyle(req.style),
-        )
-        msg = ollama.generate_batch_message(req.diff_text[:3500], req.scope_hint)
+        llm = _make_llm(cfg, CommitStyle(req.style))
+        msg = llm.generate_batch_message(req.diff_text[:3500], req.scope_hint)
         return {"commit_message": msg}
 
     return app
