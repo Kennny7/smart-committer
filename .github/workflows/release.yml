@@ -1,122 +1,546 @@
-name: Release and Distribution
+name: Release
 
 on:
   push:
     tags:
-      - 'v*'
+      - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Git tag to release (e.g., v0.1.0). Leave blank to use the triggered ref."
+        required: false
+        type: string
 
 permissions:
   contents: write
   id-token: write
 
 jobs:
-  test:
-    name: Run Test Suite
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ["3.10", "3.11", "3.12"]
+  verify:
+    name: Verify Version & Run Checks
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v3
-
-      - name: Install Dependencies
+      - name: Resolve target ref
+        id: ref
+        shell: bash
         run: |
-          uv pip install -e .
-          uv pip install pytest
+          if [ -n "${{ inputs.tag }}" ]; then
+            echo "target_ref=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "target_ref=${GITHUB_REF}" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Run Pytest
-        run: pytest
+      - name: Check out target ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ref.outputs.target_ref }}
 
-  build-binaries:
-    name: Build Standalone Executables (${{ matrix.os }})
-    needs: test
+      - name: Set up uv and Python 3.10
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: uv sync --locked --all-extras
+
+      - name: Verify version consistency across tag and packaging files
+        id: meta
+        shell: bash
+        run: |
+          eval "$(uv run python - <<'PY'
+          import os, pathlib, re
+
+          init_text = pathlib.Path("src/smart_committer/__init__.py").read_text(encoding="utf-8")
+          init_ver = re.search(r'__version__\s*=\s*"([^"]+)"', init_text).group(1)
+
+          pyproj_text = pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
+          pyproj_ver = re.search(r'^version\s*=\s*"([^"]+)"', pyproj_text, re.M).group(1)
+
+          iss_text = pathlib.Path("packaging/windows/smart-committer.iss").read_text(encoding="utf-8")
+          iss_ver = re.search(r'#define\s+MyAppVersion\s+"([^"]+)"', iss_text).group(1)
+
+          assert init_ver == pyproj_ver == iss_ver, (
+              f"Version mismatch: __init__.py={init_ver}, pyproject.toml={pyproj_ver}, smart-committer.iss={iss_ver}"
+          )
+
+          raw_ref = "${{ inputs.tag }}" or os.environ.get("GITHUB_REF_NAME", "")
+          if raw_ref.startswith("v"):
+              tag_ver = raw_ref[1:]
+              assert tag_ver == init_ver, f"Tag {raw_ref} does not match package version {init_ver}"
+              tag_name = raw_ref
+          else:
+              tag_name = f"v{init_ver}"
+
+          print(f"VER={init_ver}")
+          print(f"TAG={tag_name}")
+          PY
+          )"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Run Ruff lint
+        run: uv run ruff check src tests
+
+      - name: Run Pytest suite
+        run: uv run pytest -v
+
+  build-python:
+    name: Build Python Wheel & Sdist
+    needs: verify
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+
+      - name: Set up uv and Python 3.10
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.10"
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Upload Python distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          retention-days: 7
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+
+  build-windows:
+    name: Build & Verify Windows Release Assets
+    needs: verify
+    runs-on: windows-latest
+    outputs:
+      exe_sha256: ${{ steps.hashes.outputs.exe_sha256 }}
+      zip_sha256: ${{ steps.hashes.outputs.zip_sha256 }}
+      setup_sha256: ${{ steps.hashes.outputs.setup_sha256 }}
+
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+
+      - name: Set up uv and Python 3.10
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.10"
+
+      - name: Install dependencies and PyInstaller
+        shell: pwsh
+        run: |
+          uv sync --locked --all-extras
+          uv pip install pyinstaller
+
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          $isccPaths = @(
+            (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+
+          if (-not $isccPaths) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build Windows binary, portable zip, and setup installer
+        shell: pwsh
+        run: .\packaging\windows\build.ps1
+
+      - name: Compute SHA256 checksums
+        id: hashes
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.verify.outputs.version }}"
+          $exeHash = (Get-FileHash "dist\smart-committer.exe" -Algorithm SHA256).Hash
+          $zipHash = (Get-FileHash "dist\smart-committer-v$ver-windows-x64.zip" -Algorithm SHA256).Hash
+          $setupHash = (Get-FileHash "dist\SmartCommitter-Setup-v$ver.exe" -Algorithm SHA256).Hash
+
+          "exe_sha256=$exeHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_sha256=$zipHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup_sha256=$setupHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          retention-days: 7
+          path: |
+            dist/SmartCommitter-Setup-v${{ needs.verify.outputs.version }}.exe
+            dist/smart-committer.exe
+            dist/smart-committer-v${{ needs.verify.outputs.version }}-windows-x64.zip
+
+  build-unix:
+    name: Build Standalone Executable (${{ matrix.os }})
+    needs: verify
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         include:
-          - os: windows-latest
-            artifact_name: smart-committer-windows-amd64.exe
-            dist_file: dist/smart-committer.exe
           - os: ubuntu-latest
             artifact_name: smart-committer-linux-amd64
-            dist_file: dist/smart-committer
           - os: macos-latest
             artifact_name: smart-committer-darwin-universal
-            dist_file: dist/smart-committer
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
         with:
+          ref: ${{ needs.verify.outputs.tag }}
+
+      - name: Set up uv and Python 3.10
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
           python-version: "3.10"
 
-      - name: Install Build Tools
+      - name: Install dependencies and PyInstaller
         run: |
-          python -m pip install --upgrade pip
-          pip install . pyinstaller
+          uv sync --locked --all-extras
+          uv pip install pyinstaller
 
       - name: Build Executable
-        run: python scripts/build_executable.py
+        run: uv run --no-sync python scripts/build_executable.py
 
-      - name: Rename Artifact
+      - name: Rename and smoke-test artifact
         shell: bash
         run: |
-          mv ${{ matrix.dist_file }} dist/${{ matrix.artifact_name }}
+          ./dist/smart-committer --version
+          mv dist/smart-committer dist/${{ matrix.artifact_name }}
 
-      - name: Upload Binary Artifact
+      - name: Upload Unix artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
+          retention-days: 7
           path: dist/${{ matrix.artifact_name }}
 
-  publish-pypi:
-    name: Build & Publish to PyPI
-    needs: test
+  github-release:
+    name: Publish GitHub Release
+    needs: [verify, build-python, build-windows, build-unix]
     runs-on: ubuntu-latest
+
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v3
-
-      - name: Build Distribution Packages
-        run: uv build
-
-      - name: Publish to PyPI
-        env:
-          UV_PUBLISH_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
-        if: env.UV_PUBLISH_TOKEN != ''
-        run: uv publish
-
-  create-github-release:
-    name: Create GitHub Release
-    needs: [build-binaries, publish-pypi]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Download Artifacts
+      - name: Download Windows release assets
         uses: actions/download-artifact@v4
         with:
-          path: release-artifacts
+          name: windows-dist
+          path: release-assets
 
-      - name: Create Release and Upload Assets
+      - name: Download Linux release asset
+        uses: actions/download-artifact@v4
+        with:
+          name: smart-committer-linux-amd64
+          path: release-assets
+
+      - name: Download macOS release asset
+        uses: actions/download-artifact@v4
+        with:
+          name: smart-committer-darwin-universal
+          path: release-assets
+
+      - name: Generate Release Notes
+        shell: bash
+        run: |
+          VER="${{ needs.verify.outputs.version }}"
+          TAG="${{ needs.verify.outputs.tag }}"
+          cat <<EOF > release-notes.md
+          ### Release Artifacts (${TAG})
+
+          - **Windows Installer**: \`SmartCommitter-Setup-v${VER}.exe\`
+            - SHA256: \`${{ needs.build-windows.outputs.setup_sha256 }}\`
+          - **Standalone Windows Binary / Portable**: \`smart-committer.exe\` / \`smart-committer-v${VER}-windows-x64.zip\`
+            - \`smart-committer.exe\` SHA256: \`${{ needs.build-windows.outputs.exe_sha256 }}\`
+            - \`smart-committer-v${VER}-windows-x64.zip\` SHA256: \`${{ needs.build-windows.outputs.zip_sha256 }}\`
+          - **Linux / macOS Binaries**: \`smart-committer-linux-amd64\`, \`smart-committer-darwin-universal\`
+
+          ### Quick Install
+          - **PyPI (`pip` / `uv`)**: \`uv tool install smart-committer==${VER}\` or \`pip install smart-committer==${VER}\`
+          - **Windows Installer**: Download and run \`SmartCommitter-Setup-v${VER}.exe\`
+          - **Scoop**: \`scoop install kennny7/smart-committer\` (or \`scoop update smart-committer\`)
+          - **Chocolatey**: \`choco install smart-committer\` (or \`choco upgrade smart-committer\`)
+          - **Winget**: \`winget install Kennny7.SmartCommitter\`
+          EOF
+
+      - name: Create or Update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: release-artifacts/**/*
+          tag_name: ${{ needs.verify.outputs.tag }}
+          name: Smart Committer ${{ needs.verify.outputs.tag }}
+          body_path: release-notes.md
           generate_release_notes: true
+          files: |
+            release-assets/SmartCommitter-Setup-v${{ needs.verify.outputs.version }}.exe
+            release-assets/smart-committer.exe
+            release-assets/smart-committer-v${{ needs.verify.outputs.version }}-windows-x64.zip
+            release-assets/smart-committer-linux-amd64
+            release-assets/smart-committer-darwin-universal
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: [verify, build-python, github-release]
+    if: ${{ vars.ENABLE_PYPI_PUBLISH == 'true' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/smart-committer
+
+    steps:
+      - name: Download Python distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist
+
+      - name: Check PyPI auth mode
+        id: auth
+        shell: bash
+        env:
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -n "$PYPI_API_TOKEN" ]; then
+            echo "has_token=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_token=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up uv (when publishing with API token)
+        if: steps.auth.outputs.has_token == 'true'
+        uses: astral-sh/setup-uv@v5
+
+      - name: Publish to PyPI via API token
+        if: steps.auth.outputs.has_token == 'true'
+        env:
+          UV_PUBLISH_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: uv publish dist/*.whl dist/*.tar.gz
+
+      - name: Publish to PyPI via Trusted Publishing (OIDC)
+        if: steps.auth.outputs.has_token == 'false'
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  update-scoop:
+    name: Update Scoop Bucket (Kennny7/scoop-kennny7)
+    needs: [verify, build-windows, github-release]
+    if: ${{ vars.ENABLE_SCOOP_AUTOUPDATE == 'true' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check SCOOP_BUCKET_TOKEN availability
+        id: token
+        shell: bash
+        env:
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+        run: |
+          if [ -n "$SCOOP_BUCKET_TOKEN" ]; then
+            echo "has_token=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_token=false" >> "$GITHUB_OUTPUT"
+            echo "SCOOP_BUCKET_TOKEN secret is not set yet; skipping Scoop bucket update."
+          fi
+
+      - name: Check out Scoop bucket
+        if: steps.token.outputs.has_token == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: Kennny7/scoop-kennny7
+          token: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          path: scoop-kennny7
+
+      - name: Create or update bucket/smart-committer.json and push
+        if: steps.token.outputs.has_token == 'true'
+        shell: bash
+        run: |
+          VER="${{ needs.verify.outputs.version }}"
+          TAG="${{ needs.verify.outputs.tag }}"
+          ZIP_SHA="${{ needs.build-windows.outputs.zip_sha256 }}"
+          python3 - <<PY
+          import json, pathlib
+
+          bucket_dir = pathlib.Path("scoop-kennny7/bucket")
+          bucket_dir.mkdir(parents=True, exist_ok=True)
+          p = bucket_dir / "smart-committer.json"
+
+          if p.exists():
+              data = json.loads(p.read_text(encoding="utf-8"))
+          else:
+              data = {
+                  "version": "${VER}",
+                  "description": "AI-powered Git commit automation CLI and microservice supporting Ollama and OpenAI /v1 endpoints.",
+                  "homepage": "https://github.com/Kennny7/smart-committer",
+                  "license": "MIT",
+                  "architecture": {"64bit": {}},
+                  "bin": [
+                      ["smart-committer.exe", "smart-committer"],
+                      ["smart-committer.exe", "smc"],
+                  ],
+                  "notes": [
+                      "Run 'smc --help' or 'smart-committer --help' in any git repository, or 'smc serve' to launch the microservice."
+                  ],
+                  "checkver": "github",
+                  "autoupdate": {
+                      "architecture": {
+                          "64bit": {
+                              "url": "https://github.com/Kennny7/smart-committer/releases/download/v\$version/smart-committer-v\$version-windows-x64.zip"
+                          }
+                      }
+                  },
+              }
+
+          data["version"] = "${VER}"
+          data.setdefault("architecture", {}).setdefault("64bit", {})
+          data["architecture"]["64bit"]["url"] = (
+              f"https://github.com/Kennny7/smart-committer/releases/download/${TAG}/smart-committer-v${VER}-windows-x64.zip"
+          )
+          data["architecture"]["64bit"]["hash"] = "${ZIP_SHA}"
+          p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+          PY
+          cd scoop-kennny7
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/smart-committer.json
+          if ! git diff --cached --quiet; then
+            git commit -m "smart-committer: update to ${VER}"
+            git push
+          fi
+
+  publish-chocolatey:
+    name: Publish to Chocolatey
+    needs: [verify, build-windows, github-release]
+    if: ${{ vars.ENABLE_CHOCO_PUBLISH == 'true' }}
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+
+      - name: Build and push Chocolatey .nupkg
+        shell: pwsh
+        env:
+          CHOCO_API_KEY: ${{ secrets.CHOCO_API_KEY }}
+        run: |
+          if (-not $env:CHOCO_API_KEY) {
+            throw "CHOCO_API_KEY secret is not configured."
+          }
+
+          $ver = "${{ needs.verify.outputs.version }}"
+          $tag = "${{ needs.verify.outputs.tag }}"
+          $zipSha = "${{ needs.build-windows.outputs.zip_sha256 }}"
+          $zipName = "smart-committer-v$ver-windows-x64.zip"
+          $zipUrl = "https://github.com/Kennny7/smart-committer/releases/download/$tag/$zipName"
+
+          $pkgDir = Join-Path $env:RUNNER_TEMP "choco-smart-committer"
+          $toolsDir = Join-Path $pkgDir "tools"
+          New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
+
+          @"
+          <?xml version="1.0" encoding="utf-8"?>
+          <package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+            <metadata>
+              <id>smart-committer</id>
+              <version>$ver</version>
+              <title>Smart Committer (Kennny7 Microservices)</title>
+              <authors>Kennny7</authors>
+              <projectUrl>https://github.com/Kennny7/smart-committer</projectUrl>
+              <licenseUrl>https://github.com/Kennny7/smart-committer/blob/main/LICENSE</licenseUrl>
+              <requireLicenseAcceptance>false</requireLicenseAcceptance>
+              <tags>git commit ollama openai llm automation microservice cli</tags>
+              <summary>AI-powered Git commit automation CLI and microservice supporting Ollama and OpenAI /v1 endpoints.</summary>
+              <description>Smart Committer automates git commits using local Ollama or OpenAI-compatible (/v1) LLMs, with parallel generation, built-in secret scanning, git hooks, and a FastAPI REST microservice daemon.</description>
+            </metadata>
+            <files>
+              <file src="tools\**" target="tools" />
+            </files>
+          </package>
+          "@ | Set-Content -Path (Join-Path $pkgDir "smart-committer.nuspec") -Encoding utf8
+
+          @"
+          `$ErrorActionPreference = 'Stop'
+          `$packageArgs = @{
+            packageName    = 'smart-committer'
+            unzipLocation  = "`$(Split-Path -parent `$MyInvocation.MyCommand.Definition)"
+            url64bit       = '$zipUrl'
+            checksum64     = '$zipSha'
+            checksumType64 = 'sha256'
+          }
+          Install-ChocolateyZipPackage @packageArgs
+          "@ | Set-Content -Path (Join-Path $toolsDir "chocolateyinstall.ps1") -Encoding utf8
+
+          $licenseBody = Get-Content -Path "LICENSE" -Raw
+          "From: https://github.com/Kennny7/smart-committer/blob/main/LICENSE`r`n`r`n$licenseBody" |
+            Set-Content -Path (Join-Path $toolsDir "LICENSE.txt") -Encoding utf8
+
+          @"
+          VERIFICATION
+          Verification is intended to assist the Chocolatey moderators and community
+          in verifying that this package's contents are trustworthy.
+
+          1. Download the official release archive from GitHub:
+             $zipUrl
+
+          2. Compute the SHA256 checksum of the downloaded file (e.g., via PowerShell):
+             Get-FileHash $zipName -Algorithm SHA256
+
+          3. Confirm that the hash matches the checksum in chocolateyInstall.ps1:
+             $zipSha
+
+          License: MIT (https://github.com/Kennny7/smart-committer/blob/main/LICENSE)
+          "@ | Set-Content -Path (Join-Path $toolsDir "VERIFICATION.txt") -Encoding utf8
+
+          Push-Location $pkgDir
+          try {
+            choco pack
+            choco push "smart-committer.$ver.nupkg" --source https://push.chocolatey.org/ --api-key $env:CHOCO_API_KEY
+          }
+          finally {
+            Pop-Location
+          }
+
+  release-summary:
+    name: Release Summary
+    needs: [verify, build-windows, github-release, publish-pypi, update-scoop, publish-chocolatey]
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Write downstream package manager summary
+        shell: bash
+        run: |
+          VER="${{ needs.verify.outputs.version }}"
+          TAG="${{ needs.verify.outputs.tag }}"
+          {
+            echo "## Smart Committer ${TAG} Release Summary"
+            echo ""
+            echo "| Asset | SHA256 |"
+            echo "| :--- | :--- |"
+            echo "| \`SmartCommitter-Setup-v${VER}.exe\` | \`${{ needs.build-windows.outputs.setup_sha256 }}\` |"
+            echo "| \`smart-committer.exe\` | \`${{ needs.build-windows.outputs.exe_sha256 }}\` |"
+            echo "| \`smart-committer-v${VER}-windows-x64.zip\` | \`${{ needs.build-windows.outputs.zip_sha256 }}\` |"
+            echo ""
+            echo "### Job Status"
+            echo "- GitHub Release: \`${{ needs.github-release.result }}\`"
+            echo "- PyPI Publish: \`${{ needs.publish-pypi.result }}\`"
+            echo "- Scoop Autoupdate: \`${{ needs.update-scoop.result }}\`"
+            echo "- Chocolatey Publish: \`${{ needs.publish-chocolatey.result }}\`"
+            echo ""
+            echo "### Winget Submission Command"
+            echo "\`\`\`powershell"
+            echo "wingetcreate update Kennny7.SmartCommitter --version ${VER} --urls https://github.com/Kennny7/smart-committer/releases/download/${TAG}/SmartCommitter-Setup-v${VER}.exe --submit"
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
