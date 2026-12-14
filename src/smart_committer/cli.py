@@ -1,9 +1,11 @@
 import sys
+import threading
 from pathlib import Path
 
 import questionary
 from rich import box
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import (
     BarColumn,
@@ -18,7 +20,7 @@ from .config import Config
 from .file_filter import FileFilter
 from .git_service import GitError, GitService
 from .logger import setup_project_logger
-from .models import ChangeType, CommitMode, CommitStyle, FileChange
+from .models import ChangeType, CommitStyle, FileChange
 from .ollama_service import OllamaService
 from .secret_scanner import SecretScanner
 from .utils import build_batch_preview, build_content_preview
@@ -38,11 +40,13 @@ def _print_banner(console: Console, repo_root: Path, cfg: Config, mode: str) -> 
     console.print(
         Panel.fit(
             f"[bold cyan]Smart Committer[/bold cyan]\n"
-            f"Project:     [yellow]{repo_root}[/yellow]\n"
-            f"Model:       [magenta]{cfg.ollama_model}[/magenta]  ([dim]{cfg.ollama_host}[/dim])\n"
+            f"Project:     [yellow]{escape(str(repo_root))}[/yellow]\n"
+            f"Provider:    [blue]{cfg.resolved_provider}[/blue]\n"
+            f"Model:       [magenta]{escape(cfg.llm_model)}[/magenta]  ([dim]{escape(cfg.llm_base_url)}[/dim])\n"
             f"Commit Mode: [green]{mode}[/green]\n"
             f"Style:       [blue]{cfg.commit_style}[/blue]\n"
-            f"Logs:        [dim]{cfg.log_dir / repo_root.name}[/dim]",
+            f"Concurrency: [cyan]{cfg.concurrency} worker(s)[/cyan]\n"
+            f"Logs:        [dim]{escape(str(cfg.log_dir / repo_root.name))}[/dim]",
             border_style="cyan",
             title="[bold]System Ready[/bold]",
         )
@@ -55,6 +59,18 @@ def _ask_confirm(prompt: str, default: bool = False) -> bool:
     except (KeyboardInterrupt, EOFError):
         return False
     return bool(answer) if answer is not None else default
+
+
+def _build_llm_service(cfg: Config, style: CommitStyle) -> OllamaService:
+    return OllamaService(
+        model=cfg.llm_model,
+        host=cfg.llm_base_url,
+        style=style,
+        provider=cfg.llm_provider,
+        api_key=cfg.llm_api_key,
+        timeout=cfg.llm_timeout,
+        max_tokens=cfg.llm_max_tokens,
+    )
 
 
 def handle_hook_execution(msg_file_path: str) -> None:
@@ -78,12 +94,8 @@ def handle_hook_execution(msg_file_path: str) -> None:
         return
 
     try:
-        ollama = OllamaService(
-            model=cfg.ollama_model,
-            host=cfg.ollama_host,
-            style=CommitStyle(cfg.commit_style),
-        )
-        msg = ollama.generate_batch_message(diff[:3000])
+        llm = _build_llm_service(cfg, CommitStyle(cfg.commit_style))
+        msg = llm.generate_batch_message(diff[:3000])
         if msg:
             path.write_text(f"{msg}\n", encoding="utf-8")
     except Exception:
@@ -117,33 +129,48 @@ def run(args) -> None:
                 console.print("[yellow][INFO] No smart-committer git hook found to uninstall.[/yellow]")
             return
 
+    host_override = getattr(args, "base_url", None) or getattr(args, "ollama_host", None)
+
     # Special subcommand: models
     if getattr(args, "command", None) == "models":
-        cfg = Config().override(ollama_host=getattr(args, "ollama_host", None))
-        console.print(f"[cyan][INFO] Querying Ollama models from {cfg.ollama_host}...[/cyan]")
+        cfg = Config().override(
+            llm_base_url=host_override,
+            llm_provider=getattr(args, "provider", None),
+            llm_api_key=getattr(args, "api_key", None),
+        )
+        console.print(
+            f"[cyan][INFO] Querying {cfg.resolved_provider} models from {escape(cfg.llm_base_url)}...[/cyan]"
+        )
         try:
-            models = OllamaService.health_check(cfg.ollama_host)
-            table = Table(title="Available Ollama Models", box=box.ROUNDED)
+            models = OllamaService.health_check(
+                cfg.llm_base_url,
+                provider=cfg.llm_provider,
+                api_key=cfg.llm_api_key,
+                timeout=cfg.llm_timeout,
+            )
+            table = Table(title=f"Available Models ({cfg.resolved_provider})", box=box.ROUNDED)
             table.add_column("Model Name", style="bold cyan")
             for m in models:
                 table.add_row(m)
             console.print(table)
         except Exception as e:
-            console.print(f"[red][ERROR] Failed to query Ollama:[/red] {e}")
+            console.print(f"[red][ERROR] Failed to query models:[/red] {escape(str(e))}")
         return
 
     # Determine mode
     selected_mode = "single"
-    if getattr(args, "mode", None):
-        selected_mode = args.mode
-    elif getattr(args, "all", False):
+    if getattr(args, "all", False):
         selected_mode = "all"
     elif getattr(args, "grouped", False):
         selected_mode = "grouped"
+    elif getattr(args, "mode", None):
+        selected_mode = args.mode
 
     cfg = Config().override(
-        ollama_model=getattr(args, "model", None),
-        ollama_host=getattr(args, "ollama_host", None),
+        llm_model=getattr(args, "model", None),
+        llm_base_url=host_override,
+        llm_provider=getattr(args, "provider", None),
+        llm_api_key=getattr(args, "api_key", None),
         log_dir=Path(args.log_dir).expanduser().resolve() if getattr(args, "log_dir", None) else None,
         commit_mode=selected_mode,
         commit_style=getattr(args, "style", None),
@@ -154,33 +181,48 @@ def run(args) -> None:
         Path(args.path).expanduser().resolve() if getattr(args, "path", None) else Path.cwd()
     )
     if not project_path.exists():
-        console.print(f"[bold red][ERROR] Path does not exist:[/bold red] {project_path}")
+        console.print(f"[bold red][ERROR] Path does not exist:[/bold red] {escape(str(project_path))}")
         sys.exit(1)
 
     git = GitService(project_path)
     if not git.is_repo():
-        console.print(f"[bold red][ERROR] Not a git repository:[/bold red] {project_path}")
+        console.print(f"[bold red][ERROR] Not a git repository:[/bold red] {escape(str(project_path))}")
         sys.exit(1)
     repo_root = git.repo_root
 
     logger = setup_project_logger(cfg.log_dir, repo_root.name)
-    logger.info("Starting smart-committer for %s with model %s [mode=%s]", repo_root, cfg.ollama_model, selected_mode)
+    logger.info(
+        "Starting smart-committer for %s with provider=%s model=%s [mode=%s]",
+        repo_root,
+        cfg.resolved_provider,
+        cfg.llm_model,
+        selected_mode,
+    )
 
     _print_banner(console, repo_root, cfg, selected_mode)
 
     # Health check
     try:
-        available = OllamaService.health_check(cfg.ollama_host)
+        available = OllamaService.health_check(
+            cfg.llm_base_url,
+            provider=cfg.llm_provider,
+            api_key=cfg.llm_api_key,
+            timeout=cfg.llm_timeout,
+        )
     except RuntimeError as e:
-        console.print(f"[bold red][ERROR] {e}[/bold red]")
+        console.print(f"[bold red][ERROR] {escape(str(e))}[/bold red]")
         sys.exit(1)
 
-    if cfg.ollama_model not in available:
+    model_matched = cfg.llm_model in available or (
+        cfg.resolved_provider == "openai"
+        and any(cfg.llm_model.lower() in m.lower() for m in available)
+    )
+    if available and not model_matched:
         console.print(
-            f"[yellow][WARN] Model '{cfg.ollama_model}' is not available in local Ollama instance.[/yellow]"
+            f"[yellow][WARN] Model '{escape(cfg.llm_model)}' was not listed by {cfg.resolved_provider} endpoint.[/yellow]"
         )
-        console.print(f"Available models: {', '.join(available) or '(none)'}")
-        if not _ask_confirm("Continue anyway (Ollama will attempt pull or fail)?", default=False):
+        console.print(f"Available models: {', '.join(available)}")
+        if not _ask_confirm("Continue anyway?", default=False):
             sys.exit(1)
 
     if not git.has_user_config():
@@ -245,7 +287,7 @@ def run(args) -> None:
                 Panel.fit(
                     f"[bold red][ALERT] Potential secrets or credentials detected in {security_flagged} occurrence(s)![/bold red]\n"
                     + "\n".join(
-                        f"[yellow]- {c.path}:[/yellow] {w}"
+                        f"[yellow]- {escape(c.path)}:[/yellow] {escape(w)}"
                         for c in candidates
                         for w in c.security_warnings
                     ),
@@ -284,11 +326,7 @@ def run(args) -> None:
             return
 
     # Execution according to mode
-    ollama = OllamaService(
-        model=cfg.ollama_model,
-        host=cfg.ollama_host,
-        style=CommitStyle(cfg.commit_style),
-    )
+    llm = _build_llm_service(cfg, CommitStyle(cfg.commit_style))
 
     dry_run = getattr(args, "dry_run", False)
     interactive = getattr(args, "interactive", False)
@@ -298,15 +336,15 @@ def run(args) -> None:
 
     # MODE: ALL (Batch Commit)
     if selected_mode == "all":
-        with console.status("[cyan][PROGRESS] Generating holistic commit message via Ollama...[/cyan]"):
+        with console.status(f"[cyan][PROGRESS] Generating holistic commit message via {cfg.resolved_provider}...[/cyan]"):
             for c in candidates:
                 c.content_preview = build_content_preview(git, c, cfg.max_file_preview)
-            batch_summary = build_batch_preview(git, candidates, 3500)
-            msg = ollama.generate_batch_message(batch_summary)
+            batch_summary = build_batch_preview(git, candidates, cfg.max_diff_preview)
+            msg = llm.generate_batch_message(batch_summary)
 
         console.print(
             Panel.fit(
-                f"[yellow]{msg}[/yellow]",
+                f"[yellow]{escape(msg)}[/yellow]",
                 title="[bold]Generated Batch Commit Message[/bold]",
                 border_style="cyan",
             )
@@ -329,7 +367,7 @@ def run(args) -> None:
             console.print(f"[green][OK] Committed {len(paths)} files in commit {commit_hash}.[/green]")
             logger.info("Batch commit %s created for %d files", commit_hash, len(paths))
         except GitError as e:
-            console.print(f"[red][FAIL] Batch commit failed: {e}[/red]")
+            console.print(f"[red][FAIL] Batch commit failed: {escape(str(e))}[/red]")
             logger.error("Batch commit failed: %s", e)
             failed = len(candidates)
 
@@ -339,13 +377,15 @@ def run(args) -> None:
         console.print(f"[cyan][INFO] Partitioned into {len(groups)} logical groups.[/cyan]")
 
         for group_idx, g in enumerate(groups, 1):
-            with console.status(f"[cyan][PROGRESS] Generating message for group '{g.scope}' ({len(g.files)} files)...[/cyan]"):
+            with console.status(f"[cyan][PROGRESS] Generating message for group '{escape(g.scope)}' ({len(g.files)} files)...[/cyan]"):
                 for c in g.files:
                     c.content_preview = build_content_preview(git, c, cfg.max_file_preview)
-                preview = build_batch_preview(git, g.files, 2500)
-                msg = ollama.generate_group_message(g, preview)
+                preview = build_batch_preview(git, g.files, min(cfg.max_diff_preview, 2500))
+                msg = llm.generate_group_message(g, preview)
 
-            console.print(f"[bold cyan]Group {group_idx}/{len(groups)} [{g.scope}]:[/bold cyan] [yellow]{msg}[/yellow]")
+            console.print(
+                f"[bold cyan]Group {group_idx}/{len(groups)} [{escape(g.scope)}]:[/bold cyan] [yellow]{escape(msg)}[/yellow]"
+            )
 
             if dry_run:
                 continue
@@ -360,17 +400,17 @@ def run(args) -> None:
                 git.stage_multiple(paths)
                 h = git.commit(msg, signoff=signoff)
                 committed += len(paths)
-                console.print(f"[green][OK] Committed group '{g.scope}' ({h})[/green]")
+                console.print(f"[green][OK] Committed group '{escape(g.scope)}' ({h})[/green]")
             except GitError as e:
                 failed += len(g.files)
-                console.print(f"[red][FAIL] Commit for group '{g.scope}' failed: {e}[/red]")
+                console.print(f"[red][FAIL] Commit for group '{escape(g.scope)}' failed: {escape(str(e))}[/red]")
 
     # MODE: SINGLE (One-by-one commit)
     else:
-        # Step 1: Pre-generate messages concurrently with progress bar
-        console.print("[cyan][PROGRESS] Generating commit messages in parallel...[/cyan]")
-        for c in candidates:
-            c.content_preview = build_content_preview(git, c, cfg.max_file_preview)
+        workers = max(1, min(cfg.concurrency, len(candidates)))
+        console.print(
+            f"[cyan][PROGRESS] Generating commit messages in parallel ({workers} concurrent worker(s))...[/cyan]"
+        )
 
         progress = Progress(
             SpinnerColumn(),
@@ -381,14 +421,42 @@ def run(args) -> None:
             console=console,
         )
 
+        ui_lock = threading.Lock()
+        active_workers = 0
+
+        def _prepare(change: FileChange) -> None:
+            change.content_preview = build_content_preview(git, change, cfg.max_file_preview)
+
         with progress:
-            task = progress.add_task("Querying Ollama...", total=len(candidates))
+            task = progress.add_task(
+                f"[cyan]Parallel ({workers}w)[/cyan] dispatching...",
+                total=len(candidates),
+            )
 
-            def on_progress(completed, total, change, msg):
-                progress.update(task, description=f"[cyan]Generated[/cyan] {completed}/{total} {change.path}")
-                progress.advance(task)
+            def on_start(active: int, change: FileChange) -> None:
+                nonlocal active_workers
+                with ui_lock:
+                    active_workers = active
+                    progress.update(
+                        task,
+                        description=f"[cyan]Parallel ({active_workers} active)[/cyan] {escape(change.path)}",
+                    )
 
-            ollama.generate_parallel(candidates, max_workers=cfg.concurrency, on_progress=on_progress)
+            def on_progress(completed: int, total: int, change: FileChange, msg: str) -> None:
+                with ui_lock:
+                    progress.update(
+                        task,
+                        description=f"[cyan]Generated ({active_workers} active)[/cyan] {completed}/{total} {escape(change.path)}",
+                    )
+                    progress.advance(task)
+
+            llm.generate_parallel(
+                candidates,
+                max_workers=workers,
+                on_progress=on_progress,
+                prepare_change=_prepare,
+                on_start=on_start,
+            )
 
         # Step 2: Commit one by one
         for i, change in enumerate(candidates, 1):
@@ -396,7 +464,7 @@ def run(args) -> None:
 
             if dry_run:
                 console.print(
-                    f"[dim]{i:>3}.[/dim] {change.path}  [green]->[/green] [yellow]{msg}[/yellow]"
+                    f"[dim]{i:>3}.[/dim] {escape(change.path)}  [green]->[/green] [yellow]{escape(msg)}[/yellow]"
                 )
                 continue
 
@@ -407,7 +475,7 @@ def run(args) -> None:
                 if edited is None:
                     logger.info("Skipped by user: %s", change.path)
                     continue
-                edited = edited.strip()[:72]
+                edited = edited.strip()
                 if edited:
                     msg = edited
 
@@ -416,11 +484,13 @@ def run(args) -> None:
                 h = git.commit(msg, signoff=signoff)
                 committed += 1
                 console.print(
-                    f"[green][OK]  [/green] [dim]{i:>3}.[/dim] [{h}] {change.path} -> [yellow]{msg}[/yellow]"
+                    f"[green][OK]  [/green] [dim]{i:>3}.[/dim] [{h}] {escape(change.path)} -> [yellow]{escape(msg)}[/yellow]"
                 )
             except GitError as e:
                 failed += 1
-                console.print(f"[red][FAIL][/red] [dim]{i:>3}.[/dim] {change.path} [red]{e}[/red]")
+                console.print(
+                    f"[red][FAIL][/red] [dim]{i:>3}.[/dim] {escape(change.path)} [red]{escape(str(e))}[/red]"
+                )
                 logger.error("Commit failed for %s: %s", change.path, e)
 
     console.print()
@@ -450,11 +520,11 @@ def run(args) -> None:
 
     if should_push:
         branch = git.get_current_branch()
-        with console.status(f"[cyan][PROGRESS] Pushing {branch}...[/cyan]"):
+        with console.status(f"[cyan][PROGRESS] Pushing {escape(branch)}...[/cyan]"):
             try:
                 git.push()
-                console.print(f"[green][OK] Pushed branch {branch} successfully.[/green]")
+                console.print(f"[green][OK] Pushed branch {escape(branch)} successfully.[/green]")
                 logger.info("Pushed branch %s", branch)
             except GitError as e:
-                console.print(f"[red][ERROR] Push failed:[/red] {e}")
+                console.print(f"[red][ERROR] Push failed:[/red] {escape(str(e))}")
                 logger.error("Push failed: %s", e)
