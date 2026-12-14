@@ -119,6 +119,19 @@ class GitService:
             return self._run("diff", "--cached", "--", rel_path, check=False)
         return self._run("diff", "--cached", check=False)
 
+    def get_head_diff(self, rel_path: str) -> str:
+        """Diff against HEAD (covers both staged and unstaged changes vs previous commit)."""
+        diff = self._run("diff", "HEAD", "--", rel_path, check=False)
+        if diff:
+            return diff
+        staged = self.get_staged_diff(rel_path)
+        unstaged = self.get_diff(rel_path)
+        return (staged + "\n" + unstaged).strip()
+
+    def get_diff_stat(self, rel_path: str) -> str:
+        """Short diffstat summary against HEAD for large files."""
+        return self._run("diff", "--stat", "HEAD", "--", rel_path, check=False).strip()
+
     def get_full_diff(self) -> str:
         """Combined diff of unstaged and staged changes."""
         staged = self._run("diff", "--cached", check=False)
