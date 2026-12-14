@@ -89,6 +89,9 @@ class Config:
     llm_max_tokens: int = field(
         default_factory=lambda: int(_env_str("LLM_MAX_TOKENS", default="512"))
     )
+    llm_reasoning_effort: str = field(
+        default_factory=lambda: _env_str("LLM_REASONING_EFFORT", default="none").lower()
+    )
     log_dir: Path = field(
         default_factory=lambda: _expand(_env_str("LOG_DIR", default="~/.smart-committer/logs"))
     )
