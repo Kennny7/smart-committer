@@ -1,10 +1,13 @@
-import json
-import urllib.request
+import re
+import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Callable
+from urllib.parse import urlparse
 
+import httpx
 import ollama
 
+from .config import resolve_provider
 from .logger import get_logger
 from .models import ChangeType, CommitGroup, CommitStyle, FileChange
 
@@ -17,10 +20,10 @@ Change type: {change_type}
 {context}
 
 Strict rules:
-- Output ONLY the commit message. No quotes, no markdown, no conversational text.
+- Output ONLY the complete commit message. No quotes, no markdown, no conversational text.
 - Format: <type>(<scope>): <short description>
 - Allowed types: feat, fix, docs, style, refactor, test, chore, build, ci, perf
-- Maximum 72 characters on ONE line.
+- Keep it concise (ideally <= 72 characters) on ONE complete line; never end mid-word or mid-sentence.
 
 Commit message:"""
 
@@ -31,9 +34,9 @@ Change type: {change_type}
 {context}
 
 Strict rules:
-- Output ONLY the commit message. No quotes, no markdown, no explanation.
+- Output ONLY the complete commit message. No quotes, no markdown, no explanation.
 - Start with an imperative verb (e.g. Add, Fix, Update, Remove, Refactor).
-- Maximum 72 characters on ONE line.
+- Keep it concise (ideally <= 72 characters) on ONE complete line; never end mid-word or mid-sentence.
 
 Commit message:"""
 
@@ -44,10 +47,10 @@ Change type: {change_type}
 {context}
 
 Strict rules:
-- Output ONLY the commit message. No quotes, no markdown.
+- Output ONLY the complete commit message. No quotes, no markdown.
 - Format: [<TAG>] <short description>
 - Allowed tags: [FEAT], [FIX], [DOCS], [STYLE], [REFACTOR], [TEST], [CHORE], [PERF], [BUILD], [CI]
-- Maximum 72 characters on ONE line.
+- Keep it concise (ideally <= 72 characters) on ONE complete line; never end mid-word or mid-sentence.
 
 Commit message:"""
 
@@ -57,8 +60,8 @@ Summary of changes:
 {context}
 
 Strict rules:
-- Output ONLY the commit message. No quotes, no markdown, no preamble.
-- Line 1: <type>(<scope>): <high-level summary> (max 72 chars)
+- Output ONLY the complete commit message. No quotes, no markdown, no preamble.
+- Line 1: <type>(<scope>): <high-level summary> (concise, complete sentence)
 - Allowed types: feat, fix, docs, style, refactor, test, chore, build, ci, perf
 - Optional body: list 2 to 4 bullet points starting with '- ' detailing key updates.
 
@@ -71,28 +74,171 @@ _FALLBACK_TYPES = {
     ChangeType.RENAMED: "refactor",
 }
 
+_THINK_TAG_RE = re.compile(
+    r"<(?:think|thought|\|thought\|)>.*?</(?:think|thought|\|thought\|)>",
+    re.DOTALL | re.IGNORECASE,
+)
+_PREAMBLE_RE = re.compile(
+    r"^(?:commit message|suggested commit message|here is the commit message)\s*:\s*",
+    re.IGNORECASE,
+)
+
+
+def _normalize_openai_base(host: str) -> str:
+    base = host.strip().rstrip("/")
+    parsed = urlparse(base)
+    path = parsed.path.rstrip("/").lower()
+    if path.endswith("/v1"):
+        return base
+    return f"{base}/v1"
+
 
 class OllamaService:
-    def __init__(self, model: str, host: str, style: CommitStyle = CommitStyle.CONVENTIONAL):
-        self.model = model
-        self.host = host
+    def __init__(
+        self,
+        model: str,
+        host: str,
+        style: CommitStyle = CommitStyle.CONVENTIONAL,
+        provider: str = "auto",
+        api_key: str = "",
+        timeout: float = 120.0,
+        max_tokens: int = 512,
+    ):
+        self.model = model.strip()
+        self.host = host.strip()
         self.style = style
-        self.client = ollama.Client(host=host)
+        self.api_key = api_key.strip()
+        self.timeout = timeout
+        self.max_tokens = max_tokens
+        self.provider = resolve_provider(self.host, provider, self.api_key)
+        self._thread_local = threading.local()
+
+        if self.provider == "ollama":
+            self._default_ollama_client = ollama.Client(host=self.host, timeout=self.timeout)
+            self.client = self._default_ollama_client
+        else:
+            self._default_ollama_client = None
+            self.client = None
+
+    def _get_ollama_client(self) -> ollama.Client:
+        # Honor externally injected/mocked self.client in tests
+        if self.client is not None and self.client is not self._default_ollama_client:
+            return self.client
+        client = getattr(self._thread_local, "ollama_client", None)
+        if client is None:
+            client = ollama.Client(host=self.host, timeout=self.timeout)
+            self._thread_local.ollama_client = client
+        return client
+
+    def _get_http_client(self) -> httpx.Client:
+        client = getattr(self._thread_local, "http_client", None)
+        if client is None:
+            client = httpx.Client(
+                timeout=self.timeout,
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+            self._thread_local.http_client = client
+        return client
 
     @staticmethod
-    def health_check(host: str) -> list[str]:
-        url = host.rstrip("/") + "/api/tags"
+    def health_check(
+        host: str,
+        provider: str = "auto",
+        api_key: str = "",
+        timeout: float = 10.0,
+    ) -> list[str]:
+        clean_host = host.strip()
+        effective = resolve_provider(clean_host, provider, api_key)
+
+        if effective == "openai":
+            base_url = _normalize_openai_base(clean_host)
+            url = f"{base_url}/models"
+            headers = {"User-Agent": "smart-committer"}
+            if api_key.strip():
+                headers["Authorization"] = f"Bearer {api_key.strip()}"
+            try:
+                with httpx.Client(timeout=timeout) as client:
+                    resp = client.get(url, headers=headers)
+                    resp.raise_for_status()
+                    data = resp.json()
+            except Exception as e:
+                raise RuntimeError(
+                    f"Cannot reach OpenAI-compatible endpoint at {base_url}: {e}"
+                ) from e
+            models = data.get("data", [])
+            return [m.get("id", "") for m in models if isinstance(m, dict) and m.get("id")]
+
+        url = clean_host.rstrip("/") + "/api/tags"
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "smart-committer"})
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.get(url, headers={"User-Agent": "smart-committer"})
+                resp.raise_for_status()
+                data = resp.json()
         except Exception as e:
-            raise RuntimeError(f"Cannot reach Ollama at {host}: {e}") from e
+            raise RuntimeError(f"Cannot reach Ollama at {clean_host}: {e}") from e
         return [m.get("name") or m.get("model", "") for m in data.get("models", [])]
 
+    def _generate_raw(self, prompt: str, max_tokens: int, stop: list[str]) -> str:
+        if self.provider == "openai":
+            base_url = _normalize_openai_base(self.host)
+            url = f"{base_url}/chat/completions"
+            headers = {
+                "Content-Type": "application/json",
+                "User-Agent": "smart-committer",
+            }
+            if self.api_key:
+                headers["Authorization"] = f"Bearer {self.api_key}"
+
+            payload = {
+                "model": self.model,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are a precise git commit message generator. "
+                            "Reply with ONLY the complete commit message and no markdown fences or preamble."
+                        ),
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                "temperature": 0.2,
+                "max_tokens": max_tokens,
+                "stop": stop,
+            }
+            client = self._get_http_client()
+            resp = client.post(url, json=payload, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+            choices = data.get("choices") or []
+            if not choices:
+                return ""
+            message = choices[0].get("message") or {}
+            content = message.get("content")
+            if isinstance(content, str) and content.strip():
+                return content
+            # Some OpenAI-compatible servers return text directly on choice
+            text = choices[0].get("text")
+            return text if isinstance(text, str) else ""
+
+        client = self._get_ollama_client()
+        resp = client.generate(
+            model=self.model,
+            prompt=prompt,
+            options={
+                "temperature": 0.2,
+                "num_predict": max_tokens,
+                "stop": stop,
+            },
+        )
+        raw = (
+            resp["response"]
+            if isinstance(resp, dict)
+            else getattr(resp, "response", "")
+        )
+        return raw or ""
+
     def _clean_message(self, raw: str) -> str:
-        text = (raw or "").strip()
-        # Remove markdown code fences if model enclosed response in ```
+        text = _THINK_TAG_RE.sub("", raw or "").strip()
         raw_lines = text.splitlines()
         filtered_lines = [
             line.strip()
@@ -102,13 +248,37 @@ class OllamaService:
         if not filtered_lines:
             return ""
 
-        # First line is subject
-        subject = filtered_lines[0].strip('`"\'*#- ')
-        if len(filtered_lines) > 1 and filtered_lines[1].startswith("-"):
-            # Multi-line commit message
-            body = "\n".join(filtered_lines[1:])
-            return f"{subject}\n\n{body}"
-        return subject[:72]
+        first_line = _PREAMBLE_RE.sub("", filtered_lines[0]).strip()
+        subject = first_line.lstrip("#* ").strip('`"\'')
+        if subject.startswith("- "):
+            subject = subject[2:].strip()
+        if not subject:
+            return ""
+
+        if len(filtered_lines) > 1:
+            body_lines = [
+                line.strip('`')
+                for line in filtered_lines[1:]
+                if line.strip()
+            ]
+            if body_lines and (
+                body_lines[0].startswith("-")
+                or body_lines[0].startswith("*")
+                or len(body_lines) > 1
+            ):
+                body = "\n".join(body_lines)
+                return f"{subject}\n\n{body}"
+
+        # Preserve complete words/sentences; only wrap onto body if exceedingly long
+        if len(subject) > 100:
+            split_at = subject.rfind(" ", 0, 100)
+            if split_at > 30:
+                head = subject[:split_at].rstrip()
+                tail = subject[split_at:].strip()
+                if tail:
+                    return f"{head}\n\n{tail}"
+
+        return subject
 
     def generate_message(self, change: FileChange) -> str:
         context = (
@@ -131,22 +301,13 @@ class OllamaService:
         )
 
         try:
-            resp = self.client.generate(
-                model=self.model,
-                prompt=prompt,
-                options={
-                    "temperature": 0.2,
-                    "num_predict": 75,
-                    "stop": ["\n\n", "```"],
-                },
-            )
-            raw = (
-                resp["response"]
-                if isinstance(resp, dict)
-                else getattr(resp, "response", "")
+            raw = self._generate_raw(
+                prompt,
+                max_tokens=max(self.max_tokens, 256),
+                stop=["\n\n", "```"],
             )
         except Exception as e:
-            logger.warning("Ollama call failed for %s: %s", change.path, e)
+            logger.warning("LLM call failed for %s: %s", change.path, e)
             return self._fallback(change)
 
         msg = self._clean_message(raw)
@@ -157,25 +318,16 @@ class OllamaService:
     def generate_batch_message(self, context_summary: str, scope_hint: str | None = None) -> str:
         prompt = _PROMPT_BATCH_CONVENTIONAL.format(context=context_summary)
         try:
-            resp = self.client.generate(
-                model=self.model,
-                prompt=prompt,
-                options={
-                    "temperature": 0.2,
-                    "num_predict": 120,
-                    "stop": ["```"],
-                },
-            )
-            raw = (
-                resp["response"]
-                if isinstance(resp, dict)
-                else getattr(resp, "response", "")
+            raw = self._generate_raw(
+                prompt,
+                max_tokens=max(self.max_tokens, 512),
+                stop=["```"],
             )
             msg = self._clean_message(raw)
             if msg:
                 return msg
         except Exception as e:
-            logger.warning("Ollama batch generation failed: %s", e)
+            logger.warning("LLM batch generation failed: %s", e)
 
         scope = scope_hint or "project"
         return f"chore({scope}): update project files and dependencies"
@@ -189,25 +341,20 @@ class OllamaService:
             + "Strict rules:\n"
             + f"- Format: <type>({group.scope}): <short description>\n"
             + "- Allowed types: feat, fix, docs, style, refactor, test, chore, perf\n"
-            + "- Maximum 72 characters on one line.\n"
-            + "- Output ONLY the commit message."
+            + "- Keep it concise (ideally <= 72 characters) on one complete line; never end mid-word.\n"
+            + "- Output ONLY the complete commit message."
         )
         try:
-            resp = self.client.generate(
-                model=self.model,
-                prompt=prompt,
-                options={"temperature": 0.2, "num_predict": 60, "stop": ["\n"]},
-            )
-            raw = (
-                resp["response"]
-                if isinstance(resp, dict)
-                else getattr(resp, "response", "")
+            raw = self._generate_raw(
+                prompt,
+                max_tokens=max(self.max_tokens, 256),
+                stop=["\n\n", "```"],
             )
             msg = self._clean_message(raw)
             if msg:
                 return msg
         except Exception as e:
-            logger.warning("Ollama group generation failed for %s: %s", group.scope, e)
+            logger.warning("LLM group generation failed for %s: %s", group.scope, e)
 
         return f"chore({group.scope}): update {len(group.files)} file(s)"
 
@@ -216,19 +363,41 @@ class OllamaService:
         changes: list[FileChange],
         max_workers: int = 4,
         on_progress: Callable[[int, int, FileChange, str], None] | None = None,
+        prepare_change: Callable[[FileChange], None] | None = None,
+        on_start: Callable[[int, FileChange], None] | None = None,
     ) -> list[str]:
-        """Generate messages for candidates in parallel with progress reporting."""
+        """Generate messages for candidates concurrently using a thread pool."""
+        if not changes:
+            return []
+
         results: list[str] = [""] * len(changes)
         total = len(changes)
+        workers = max(1, min(max_workers, total))
+        active_lock = threading.Lock()
+        active_count = 0
 
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        def _process(idx: int, change: FileChange) -> str:
+            nonlocal active_count
+            with active_lock:
+                active_count += 1
+                current_active = active_count
+            if on_start:
+                on_start(current_active, change)
+            try:
+                if prepare_change is not None and not change.content_preview:
+                    prepare_change(change)
+                return self.generate_message(change)
+            finally:
+                with active_lock:
+                    active_count -= 1
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
             future_to_index = {
-                executor.submit(self.generate_message, change): idx
+                executor.submit(_process, idx, change): idx
                 for idx, change in enumerate(changes)
             }
 
-            completed_count = 0
-            for future in as_completed(future_to_index):
+            for completed_count, future in enumerate(as_completed(future_to_index), 1):
                 idx = future_to_index[future]
                 change = changes[idx]
                 try:
@@ -239,7 +408,6 @@ class OllamaService:
 
                 results[idx] = msg
                 change.suggested_message = msg
-                completed_count += 1
                 if on_progress:
                     on_progress(completed_count, total, change, msg)
 
@@ -248,7 +416,10 @@ class OllamaService:
     def _fallback(self, change: FileChange) -> str:
         prefix = _FALLBACK_TYPES.get(change.change_type, "chore")
         if self.style == CommitStyle.GITMOJI:
-            return f"[{prefix.upper()}] update {change.path}"[:72]
+            return f"[{prefix.upper()}] update {change.path}"
         if self.style == CommitStyle.SIMPLE:
-            return f"Update {change.path}"[:72]
-        return f"{prefix}: update {change.path}"[:72]
+            return f"Update {change.path}"
+        return f"{prefix}: update {change.path}"
+
+
+LLMService = OllamaService
