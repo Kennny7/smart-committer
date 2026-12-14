@@ -15,14 +15,21 @@ class GitError(RuntimeError):
 class GitService:
     def __init__(self, start_path: Path):
         self.start_path = start_path
-        self.repo_root = self._find_root()
+        try:
+            self.repo_root = self._find_root()
+            self._is_git_repo = True
+        except GitError:
+            self.repo_root = start_path
+            self._is_git_repo = False
 
     # Low level runner
     def _run(self, *args: str, check: bool = True) -> str:
+        cwd = str(getattr(self, "repo_root", None) or self.start_path)
         try:
             result = subprocess.run(
                 ["git", *args],
-                cwd=str(self.start_path),
+                cwd=cwd,
+                check=False,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -42,6 +49,8 @@ class GitService:
 
     # Queries
     def is_repo(self) -> bool:
+        if not self._is_git_repo:
+            return False
         try:
             self._run("rev-parse", "--is-inside-work-tree")
             return True
@@ -138,9 +147,8 @@ class GitService:
         cmd = ["commit", "-m", message]
         if signoff:
             cmd.append("-s")
-        out = self._run(*cmd)
-        hash_out = self._run("rev-parse", "--short", "HEAD", check=False).strip()
-        return hash_out
+        self._run(*cmd)
+        return self._run("rev-parse", "--short", "HEAD", check=False).strip()
 
     def push(self, set_upstream: bool = True) -> None:
         branch = self.get_current_branch()
