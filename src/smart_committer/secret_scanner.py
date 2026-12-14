@@ -84,9 +84,7 @@ class SecretScanner:
         if name.startswith(".env.") and not name.endswith(".example"):
             return True
         sensitive_suffixes = {".pem", ".key", ".pkcs12", ".p12", ".pfx", ".kdbx"}
-        if path.suffix.lower() in sensitive_suffixes:
-            return True
-        return False
+        return path.suffix.lower() in sensitive_suffixes
 
     @classmethod
     def scan_text(cls, text: str, max_findings: int = 5) -> list[SecretFinding]:
