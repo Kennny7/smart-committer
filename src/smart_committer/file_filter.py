@@ -123,8 +123,7 @@ class FileFilter:
 
     def is_allowed(self, rel_path: str) -> bool:
         norm = rel_path.replace("\\", "/")
-        if norm.startswith("./"):
-            norm = norm[2:]
+        norm = norm.removeprefix("./")
 
         # 1. Explicit exclude wins.
         if any(s.match_file(norm) for s in self._excludes):
@@ -139,8 +138,4 @@ class FileFilter:
             return False
 
         # 4. If user restricted with --include, only those pass.
-        if self._includes:
-            if not any(s.match_file(norm) for s in self._includes):
-                return False
-
-        return True
+        return not (self._includes and not any(s.match_file(norm) for s in self._includes))
