@@ -26,15 +26,19 @@ except ImportError:
 
 
 def _make_llm(cfg: Config, style: CommitStyle) -> OllamaService:
+    candidates = cfg.endpoint_candidates
+    primary = candidates[0]
     return OllamaService(
-        model=cfg.llm_model,
-        host=cfg.llm_base_url,
+        model=primary.model,
+        host=primary.base_url,
         style=style,
-        provider=cfg.llm_provider,
-        api_key=cfg.llm_api_key,
+        provider=primary.provider,
+        api_key=primary.api_key,
         timeout=cfg.llm_timeout,
         max_tokens=cfg.llm_max_tokens,
         reasoning_effort=cfg.llm_reasoning_effort,
+        fallback_endpoints=candidates[1:],
+        health_timeout=cfg.llm_health_timeout,
     )
 
 
@@ -69,6 +73,7 @@ def create_app() -> Any:
         ollama_model: str
         ollama_reachable: bool
         available_models: list[str]
+        fallback_count: int = 0
 
     class StatusRequest(BaseModel):
         repo_path: str = "."
@@ -122,14 +127,14 @@ def create_app() -> Any:
     @app.get("/api/v1/health", response_model=HealthResponse)
     def health_check():
         cfg = Config()
+        candidates = cfg.endpoint_candidates
+        active_ep = candidates[0]
         reachable = True
         models: list[str] = []
         try:
-            models = OllamaService.health_check(
-                cfg.llm_base_url,
-                provider=cfg.llm_provider,
-                api_key=cfg.llm_api_key,
-                timeout=cfg.llm_timeout,
+            active_ep, models, _ = OllamaService.select_healthy_endpoint(
+                candidates,
+                timeout=min(cfg.llm_timeout, cfg.llm_health_timeout),
             )
         except Exception:
             reachable = False
@@ -137,27 +142,27 @@ def create_app() -> Any:
         return HealthResponse(
             status="ok",
             version=__version__,
-            llm_provider=cfg.resolved_provider,
-            ollama_host=cfg.llm_base_url,
-            ollama_model=cfg.llm_model,
+            llm_provider=active_ep.resolved_provider,
+            ollama_host=active_ep.base_url,
+            ollama_model=active_ep.model,
             ollama_reachable=reachable,
             available_models=models,
+            fallback_count=max(0, len(candidates) - 1),
         )
 
     @app.get("/api/v1/models")
     def list_models():
         cfg = Config()
         try:
-            models = OllamaService.health_check(
-                cfg.llm_base_url,
-                provider=cfg.llm_provider,
-                api_key=cfg.llm_api_key,
-                timeout=cfg.llm_timeout,
+            active_ep, models, _ = OllamaService.select_healthy_endpoint(
+                cfg.endpoint_candidates,
+                timeout=min(cfg.llm_timeout, cfg.llm_health_timeout),
             )
             return {
-                "provider": cfg.resolved_provider,
+                "provider": active_ep.resolved_provider,
+                "base_url": active_ep.base_url,
                 "models": models,
-                "active": cfg.llm_model,
+                "active": active_ep.model,
             }
         except Exception as e:
             raise HTTPException(status_code=503, detail=str(e))
