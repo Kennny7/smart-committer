@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 import httpx
 import ollama
 
-from .config import resolve_provider
+from .config import LLMEndpoint, deduplicate_endpoints, resolve_provider
 from .logger import get_logger
 from .models import ChangeType, CommitGroup, CommitStyle, FileChange
 
@@ -109,6 +109,15 @@ def _normalize_openai_base(host: str) -> str:
     return f"{base}/v1"
 
 
+def model_matches(target_model: str, available: list[str], provider: str) -> bool:
+    """Return True when target_model is present in the endpoint's listed models."""
+    if not target_model or not available:
+        return True
+    if target_model in available:
+        return True
+    return provider == "openai" and any(target_model.lower() in m.lower() for m in available)
+
+
 class OllamaService:
     def __init__(
         self,
@@ -120,17 +129,30 @@ class OllamaService:
         timeout: float = 120.0,
         max_tokens: int = 512,
         reasoning_effort: str = "none",
+        fallback_endpoints: list[LLMEndpoint] | None = None,
+        health_timeout: float = 5.0,
     ):
         self.model = model.strip()
         self.host = host.strip()
         self.style = style
         self.api_key = api_key.strip()
         self.timeout = timeout
+        self.health_timeout = health_timeout
         self.max_tokens = max_tokens
         self.reasoning_effort = (reasoning_effort or "").strip().lower()
         self.provider = resolve_provider(self.host, provider, self.api_key)
         self._thread_local = threading.local()
-        self._reasoning_effort_supported = True
+        self._endpoint_lock = threading.Lock()
+        self._reasoning_effort_map: dict[tuple[str, str], bool] = {}
+
+        primary_ep = LLMEndpoint(
+            base_url=self.host.rstrip("/"),
+            model=self.model,
+            provider=provider,
+            api_key=self.api_key,
+        )
+        self._endpoints = deduplicate_endpoints([primary_ep, *(fallback_endpoints or [])])
+        self._active_index = 0
 
         if self.provider == "ollama":
             self._default_ollama_client = ollama.Client(host=self.host, timeout=self.timeout)
@@ -139,21 +161,47 @@ class OllamaService:
             self._default_ollama_client = None
             self.client = None
 
-    def _get_ollama_client(self) -> ollama.Client:
+    @property
+    def active_endpoint(self) -> LLMEndpoint:
+        with self._endpoint_lock:
+            return self._endpoints[self._active_index]
+
+    @property
+    def _reasoning_effort_supported(self) -> bool:
+        key = self.active_endpoint.key
+        return self._reasoning_effort_map.get(key, True)
+
+    @_reasoning_effort_supported.setter
+    def _reasoning_effort_supported(self, value: bool) -> None:
+        self._reasoning_effort_map[self.active_endpoint.key] = value
+
+    def _get_ollama_client(self, host: str | None = None) -> ollama.Client:
         # Honor externally injected/mocked self.client in tests
-        if self.client is not None and self.client is not self._default_ollama_client:
+        target_host = (host or self.host).strip()
+        if (
+            self.client is not None
+            and self.client is not self._default_ollama_client
+            and target_host.rstrip("/") == self.host.rstrip("/")
+        ):
             return self.client
-        client = getattr(self._thread_local, "ollama_client", None)
+        clients: dict[str, ollama.Client] | None = getattr(
+            self._thread_local, "ollama_clients", None
+        )
+        if clients is None:
+            clients = {}
+            self._thread_local.ollama_clients = clients
+        client = clients.get(target_host)
         if client is None:
-            client = ollama.Client(host=self.host, timeout=self.timeout)
-            self._thread_local.ollama_client = client
+            client = ollama.Client(host=target_host, timeout=self.timeout)
+            clients[target_host] = client
         return client
 
     def _get_http_client(self) -> httpx.Client:
         client = getattr(self._thread_local, "http_client", None)
         if client is None:
+            connect_timeout = min(self.timeout, self.health_timeout)
             client = httpx.Client(
-                timeout=self.timeout,
+                timeout=httpx.Timeout(timeout=self.timeout, connect=connect_timeout),
                 limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
             )
             self._thread_local.http_client = client
@@ -197,19 +245,86 @@ class OllamaService:
             raise RuntimeError(f"Cannot reach Ollama at {clean_host}: {e}") from e
         return [m.get("name") or m.get("model", "") for m in data.get("models", [])]
 
-    def _generate_raw(self, prompt: str, max_tokens: int, stop: list[str] | None = None) -> str:
-        if self.provider == "openai":
-            base_url = _normalize_openai_base(self.host)
+    @staticmethod
+    def select_healthy_endpoint(
+        endpoints: list[LLMEndpoint],
+        timeout: float = 5.0,
+    ) -> tuple[LLMEndpoint, list[str], list[tuple[LLMEndpoint, str]]]:
+        """Probe endpoints in priority order and return the first healthy match.
+
+        Returns (selected_endpoint, available_models, skipped_endpoints).
+        Prefers an endpoint that both responds and advertises its configured model;
+        falls back to the first reachable endpoint if none advertise an exact match.
+        """
+        if not endpoints:
+            raise RuntimeError("No LLM endpoints configured.")
+
+        skipped: list[tuple[LLMEndpoint, str]] = []
+        first_mismatch: tuple[LLMEndpoint, list[str], int] | None = None
+
+        for ep in endpoints:
+            try:
+                available = OllamaService.health_check(
+                    ep.base_url,
+                    provider=ep.provider,
+                    api_key=ep.api_key,
+                    timeout=timeout,
+                )
+            except RuntimeError as e:
+                skipped.append((ep, str(e)))
+                continue
+
+            resolved = ep
+            if not ep.model and available:
+                resolved = LLMEndpoint(
+                    base_url=ep.base_url,
+                    model=available[0],
+                    provider=ep.provider,
+                    api_key=ep.api_key,
+                )
+
+            if not available or model_matches(
+                resolved.model, available, resolved.resolved_provider
+            ):
+                return resolved, available, skipped
+
+            reason = (
+                f"model '{resolved.model}' not listed by {resolved.base_url} "
+                f"(available: {', '.join(available)})"
+            )
+            if first_mismatch is None:
+                first_mismatch = (resolved, available, len(skipped))
+            skipped.append((resolved, reason))
+
+        if first_mismatch is not None:
+            fallback_ep, fallback_models, mismatch_idx = first_mismatch
+            return fallback_ep, fallback_models, skipped[:mismatch_idx]
+
+        details = "; ".join(f"{ep.base_url} ({ep.model or 'auto'}): {err}" for ep, err in skipped)
+        raise RuntimeError(f"All configured LLM endpoints are unreachable: {details}")
+
+    def _generate_raw(
+        self,
+        prompt: str,
+        max_tokens: int,
+        stop: list[str] | None = None,
+        endpoint: LLMEndpoint | None = None,
+    ) -> str:
+        ep = endpoint or self.active_endpoint
+        ep_provider = ep.resolved_provider
+        ep_key = ep.key
+        if ep_provider == "openai":
+            base_url = _normalize_openai_base(ep.base_url)
             url = f"{base_url}/chat/completions"
             headers = {
                 "Content-Type": "application/json",
                 "User-Agent": "smart-committer",
             }
-            if self.api_key:
-                headers["Authorization"] = f"Bearer {self.api_key}"
+            if ep.api_key:
+                headers["Authorization"] = f"Bearer {ep.api_key}"
 
             payload: dict[str, object] = {
-                "model": self.model,
+                "model": ep.model,
                 "messages": [
                     {
                         "role": "system",
@@ -226,7 +341,7 @@ class OllamaService:
             if stop:
                 payload["stop"] = stop
             if (
-                self._reasoning_effort_supported
+                self._reasoning_effort_map.get(ep_key, True)
                 and self.reasoning_effort
                 and self.reasoning_effort != "auto"
             ):
@@ -236,7 +351,7 @@ class OllamaService:
             resp = client.post(url, json=payload, headers=headers)
             if resp.status_code in (400, 422) and "reasoning_effort" in payload:
                 # Retry cleanly if server rejects reasoning_effort parameter
-                self._reasoning_effort_supported = False
+                self._reasoning_effort_map[ep_key] = False
                 retry_payload = {k: v for k, v in payload.items() if k != "reasoning_effort"}
                 resp = client.post(url, json=retry_payload, headers=headers)
 
@@ -265,7 +380,7 @@ class OllamaService:
             text = choices[0].get("text")
             return text if isinstance(text, str) else ""
 
-        client = self._get_ollama_client()
+        client = self._get_ollama_client(ep.base_url)
         options: dict[str, object] = {
             "temperature": 0.2,
             "num_predict": max_tokens,
@@ -273,7 +388,7 @@ class OllamaService:
         if stop:
             options["stop"] = stop
         resp = client.generate(
-            model=self.model,
+            model=ep.model,
             prompt=prompt,
             options=options,
         )
@@ -283,6 +398,62 @@ class OllamaService:
             else getattr(resp, "response", "")
         )
         return raw or ""
+
+    def _call_with_failover(
+        self,
+        prompt: str,
+        max_tokens: int,
+        stop: list[str] | None = None,
+    ) -> str:
+        """Call the active endpoint, failing over cleanly across configured fallbacks."""
+        with self._endpoint_lock:
+            start_idx = self._active_index
+            endpoints = list(self._endpoints)
+
+        total = len(endpoints)
+        if total == 1:
+            raw = self._generate_raw(prompt, max_tokens=max_tokens, stop=stop, endpoint=endpoints[0])
+            return self._clean_message(raw)
+
+        last_error: Exception | None = None
+        for offset in range(total):
+            idx = (start_idx + offset) % total
+            ep = endpoints[idx]
+            try:
+                raw = self._generate_raw(prompt, max_tokens=max_tokens, stop=stop, endpoint=ep)
+                msg = self._clean_message(raw)
+                if msg:
+                    if idx != start_idx:
+                        with self._endpoint_lock:
+                            if self._active_index == start_idx:
+                                self._active_index = idx
+                                self.host = ep.base_url
+                                self.model = ep.model
+                                self.provider = ep.resolved_provider
+                                self.api_key = ep.api_key
+                        logger.warning(
+                            "Switched active LLM to fallback %s (%s)", ep.model, ep.base_url
+                        )
+                    return msg
+                if offset < total - 1:
+                    logger.warning(
+                        "LLM endpoint %s (%s) returned empty response; trying fallback",
+                        ep.base_url,
+                        ep.model,
+                    )
+            except Exception as e:
+                last_error = e
+                if offset < total - 1:
+                    logger.warning(
+                        "LLM endpoint %s (%s) failed (%s); trying fallback",
+                        ep.base_url,
+                        ep.model,
+                        e,
+                    )
+
+        if last_error is not None:
+            raise last_error
+        return ""
 
     def _clean_message(self, raw: str) -> str:
         text = _THINK_TAG_RE.sub("", raw or "").strip()
@@ -351,7 +522,7 @@ class OllamaService:
 
         try:
             # Never pass "\n\n" in stop sequences: thinking models emit "\n\n" inside reasoning blocks
-            raw = self._generate_raw(
+            msg = self._call_with_failover(
                 prompt,
                 max_tokens=max(self.max_tokens, 512),
                 stop=["```"],
@@ -360,7 +531,6 @@ class OllamaService:
             logger.warning("LLM call failed for %s: %s", change.path, e)
             return self._fallback(change)
 
-        msg = self._clean_message(raw)
         if not msg:
             logger.warning("LLM returned empty commit message for %s; using fallback", change.path)
             return self._fallback(change)
@@ -369,12 +539,11 @@ class OllamaService:
     def generate_batch_message(self, context_summary: str, scope_hint: str | None = None) -> str:
         prompt = _PROMPT_BATCH_CONVENTIONAL.format(context=context_summary)
         try:
-            raw = self._generate_raw(
+            msg = self._call_with_failover(
                 prompt,
                 max_tokens=max(self.max_tokens, 768),
                 stop=["```"],
             )
-            msg = self._clean_message(raw)
             if msg:
                 return msg
             logger.warning("LLM returned empty batch commit message; using fallback")
@@ -398,12 +567,11 @@ class OllamaService:
             + "- Output ONLY the complete commit message."
         )
         try:
-            raw = self._generate_raw(
+            msg = self._call_with_failover(
                 prompt,
                 max_tokens=max(self.max_tokens, 512),
                 stop=["```"],
             )
-            msg = self._clean_message(raw)
             if msg:
                 return msg
             logger.warning("LLM returned empty group message for %s; using fallback", group.scope)
