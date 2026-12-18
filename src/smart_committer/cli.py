@@ -16,12 +16,12 @@ from rich.progress import (
 )
 from rich.table import Table
 
-from .config import Config
+from .config import Config, LLMEndpoint, get_loaded_env_files
 from .file_filter import FileFilter
 from .git_service import GitError, GitService
 from .logger import setup_project_logger
 from .models import ChangeType, CommitStyle, FileChange
-from .ollama_service import OllamaService
+from .ollama_service import OllamaService, model_matches
 from .secret_scanner import SecretScanner
 from .utils import build_batch_preview, build_content_preview
 
@@ -36,13 +36,28 @@ def _parse_change_type(status: str) -> ChangeType:
     return ChangeType.MODIFIED
 
 
-def _print_banner(console: Console, repo_root: Path, cfg: Config, mode: str) -> None:
+def _print_banner(
+    console: Console,
+    repo_root: Path,
+    cfg: Config,
+    mode: str,
+    active_ep: LLMEndpoint | None = None,
+) -> None:
+    ep = active_ep or cfg.endpoint_candidates[0]
+    fallbacks = cfg.endpoint_candidates[1:]
+    env_files = get_loaded_env_files()
+    env_label = ", ".join(str(p) for p in env_files) if env_files else "shell / defaults"
+    fallback_line = (
+        f"Fallbacks:   [dim]{len(fallbacks)} configured[/dim]\n" if fallbacks else ""
+    )
     console.print(
         Panel.fit(
             f"[bold cyan]Smart Committer[/bold cyan]\n"
             f"Project:     [yellow]{escape(str(repo_root))}[/yellow]\n"
-            f"Provider:    [blue]{cfg.resolved_provider}[/blue]\n"
-            f"Model:       [magenta]{escape(cfg.llm_model)}[/magenta]  ([dim]{escape(cfg.llm_base_url)}[/dim])\n"
+            f"Provider:    [blue]{ep.resolved_provider}[/blue]\n"
+            f"Model:       [magenta]{escape(ep.model)}[/magenta]  ([dim]{escape(ep.base_url)}[/dim])\n"
+            f"{fallback_line}"
+            f"Config:      [dim]{escape(env_label)}[/dim]\n"
             f"Commit Mode: [green]{mode}[/green]\n"
             f"Style:       [blue]{cfg.commit_style}[/blue]\n"
             f"Concurrency: [cyan]{cfg.concurrency} worker(s)[/cyan]\n"
@@ -61,16 +76,28 @@ def _ask_confirm(prompt: str, default: bool = False) -> bool:
     return bool(answer) if answer is not None else default
 
 
-def _build_llm_service(cfg: Config, style: CommitStyle) -> OllamaService:
+def _build_llm_service(
+    cfg: Config,
+    style: CommitStyle,
+    active_endpoint: LLMEndpoint | None = None,
+    skipped_keys: set[tuple[str, str]] | None = None,
+) -> OllamaService:
+    candidates = cfg.endpoint_candidates
+    primary = active_endpoint or candidates[0]
+    excluded = set(skipped_keys or ())
+    excluded.add(primary.key)
+    fallbacks = [ep for ep in candidates if ep.key not in excluded]
     return OllamaService(
-        model=cfg.llm_model,
-        host=cfg.llm_base_url,
+        model=primary.model,
+        host=primary.base_url,
         style=style,
-        provider=cfg.llm_provider,
-        api_key=cfg.llm_api_key,
+        provider=primary.provider,
+        api_key=primary.api_key,
         timeout=cfg.llm_timeout,
         max_tokens=cfg.llm_max_tokens,
         reasoning_effort=cfg.llm_reasoning_effort,
+        fallback_endpoints=fallbacks,
+        health_timeout=cfg.llm_health_timeout,
     )
 
 
@@ -139,23 +166,61 @@ def run(args) -> None:
             llm_provider=getattr(args, "provider", None),
             llm_api_key=getattr(args, "api_key", None),
         )
-        console.print(
-            f"[cyan][INFO] Querying {cfg.resolved_provider} models from {escape(cfg.llm_base_url)}...[/cyan]"
-        )
-        try:
-            models = OllamaService.health_check(
-                cfg.llm_base_url,
-                provider=cfg.llm_provider,
-                api_key=cfg.llm_api_key,
-                timeout=cfg.llm_timeout,
+        candidates = cfg.endpoint_candidates
+        probe_timeout = min(cfg.llm_timeout, cfg.llm_health_timeout)
+
+        if len(candidates) == 1:
+            ep = candidates[0]
+            console.print(
+                f"[cyan][INFO] Querying {ep.resolved_provider} models from {escape(ep.base_url)}...[/cyan]"
             )
-            table = Table(title=f"Available Models ({cfg.resolved_provider})", box=box.ROUNDED)
-            table.add_column("Model Name", style="bold cyan")
-            for m in models:
-                table.add_row(m)
-            console.print(table)
-        except Exception as e:
-            console.print(f"[red][ERROR] Failed to query models:[/red] {escape(str(e))}")
+            try:
+                models = OllamaService.health_check(
+                    ep.base_url,
+                    provider=ep.provider,
+                    api_key=ep.api_key,
+                    timeout=cfg.llm_timeout,
+                )
+                table = Table(title=f"Available Models ({ep.resolved_provider})", box=box.ROUNDED)
+                table.add_column("Model Name", style="bold cyan")
+                for m in models:
+                    table.add_row(m)
+                console.print(table)
+            except Exception as e:
+                console.print(f"[red][ERROR] Failed to query models:[/red] {escape(str(e))}")
+            return
+
+        table = Table(title="Configured LLM Endpoints", box=box.ROUNDED)
+        table.add_column("#", style="dim", justify="right", width=3)
+        table.add_column("Role", style="cyan", width=9)
+        table.add_column("Status", width=6)
+        table.add_column("Endpoint", style="white")
+        table.add_column("Configured Model", style="magenta")
+        table.add_column("Served / Error", style="dim")
+        for idx, ep in enumerate(candidates, 1):
+            role = "primary" if idx == 1 else "fallback"
+            try:
+                models = OllamaService.health_check(
+                    ep.base_url,
+                    provider=ep.provider,
+                    api_key=ep.api_key,
+                    timeout=probe_timeout,
+                )
+                matched = model_matches(ep.model, models, ep.resolved_provider)
+                status = "[green]UP[/green]" if matched else "[yellow]WARN[/yellow]"
+                detail = ", ".join(models) if models else "(no models listed)"
+            except Exception as e:
+                status = "[red]DOWN[/red]"
+                detail = str(e)
+            table.add_row(
+                str(idx),
+                role,
+                status,
+                escape(ep.base_url),
+                escape(ep.model or "(auto)"),
+                escape(detail),
+            )
+        console.print(table)
         return
 
     # Determine mode
@@ -200,27 +265,43 @@ def run(args) -> None:
         selected_mode,
     )
 
-    _print_banner(console, repo_root, cfg, selected_mode)
-
-    # Health check
+    # Health check with ordered fallback selection
+    candidates_llm = cfg.endpoint_candidates
     try:
-        available = OllamaService.health_check(
-            cfg.llm_base_url,
-            provider=cfg.llm_provider,
-            api_key=cfg.llm_api_key,
-            timeout=cfg.llm_timeout,
+        active_ep, available, skipped = OllamaService.select_healthy_endpoint(
+            candidates_llm,
+            timeout=min(cfg.llm_timeout, cfg.llm_health_timeout),
         )
     except RuntimeError as e:
+        _print_banner(console, repo_root, cfg, selected_mode)
         console.print(f"[bold red][ERROR] {escape(str(e))}[/bold red]")
         sys.exit(1)
 
-    model_matched = cfg.llm_model in available or (
-        cfg.resolved_provider == "openai"
-        and any(cfg.llm_model.lower() in m.lower() for m in available)
-    )
-    if available and not model_matched:
+    _print_banner(console, repo_root, cfg, selected_mode, active_ep=active_ep)
+
+    if skipped:
+        for failed_ep, reason in skipped:
+            console.print(
+                f"[yellow][WARN] Skipped {escape(failed_ep.base_url)} "
+                f"({escape(failed_ep.model or 'auto')}): {escape(reason)}[/yellow]"
+            )
+            logger.warning(
+                "Skipped unreachable/unmatched endpoint %s (%s): %s",
+                failed_ep.base_url,
+                failed_ep.model,
+                reason,
+            )
         console.print(
-            f"[yellow][WARN] Model '{escape(cfg.llm_model)}' was not listed by {cfg.resolved_provider} endpoint.[/yellow]"
+            f"[cyan][INFO] Using fallback LLM: {escape(active_ep.model)} "
+            f"({escape(active_ep.base_url)})[/cyan]"
+        )
+
+    skipped_keys = {ep.key for ep, _ in skipped}
+    if available and not model_matches(
+        active_ep.model, available, active_ep.resolved_provider
+    ):
+        console.print(
+            f"[yellow][WARN] Model '{escape(active_ep.model)}' was not listed by {active_ep.resolved_provider} endpoint.[/yellow]"
         )
         console.print(f"Available models: {', '.join(available)}")
         if not _ask_confirm("Continue anyway?", default=False):
@@ -327,7 +408,12 @@ def run(args) -> None:
             return
 
     # Execution according to mode
-    llm = _build_llm_service(cfg, CommitStyle(cfg.commit_style))
+    llm = _build_llm_service(
+        cfg,
+        CommitStyle(cfg.commit_style),
+        active_endpoint=active_ep,
+        skipped_keys=skipped_keys,
+    )
 
     dry_run = getattr(args, "dry_run", False)
     interactive = getattr(args, "interactive", False)
@@ -337,7 +423,7 @@ def run(args) -> None:
 
     # MODE: ALL (Batch Commit)
     if selected_mode == "all":
-        with console.status(f"[cyan][PROGRESS] Generating holistic commit message via {cfg.resolved_provider}...[/cyan]"):
+        with console.status(f"[cyan][PROGRESS] Generating holistic commit message via {active_ep.resolved_provider}...[/cyan]"):
             for c in candidates:
                 c.content_preview = build_content_preview(git, c, cfg.max_file_preview)
             batch_summary = build_batch_preview(git, candidates, cfg.max_diff_preview)
@@ -493,6 +579,12 @@ def run(args) -> None:
                     f"[red][FAIL][/red] [dim]{i:>3}.[/dim] {escape(change.path)} [red]{escape(str(e))}[/red]"
                 )
                 logger.error("Commit failed for %s: %s", change.path, e)
+
+    if llm.host.rstrip("/") != active_ep.base_url.rstrip("/") or llm.model != active_ep.model:
+        console.print(
+            f"[cyan][INFO] Switched to fallback LLM during run: "
+            f"{escape(llm.model)} ({escape(llm.host)})[/cyan]"
+        )
 
     console.print()
     console.print(
