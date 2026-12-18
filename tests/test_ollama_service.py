@@ -1,7 +1,16 @@
 import time
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from smart_committer.config import Config, resolve_provider
+import pytest
+
+from smart_committer import config as config_mod
+from smart_committer.config import (
+    Config,
+    LLMEndpoint,
+    parse_fallback_endpoints,
+    resolve_provider,
+)
 from smart_committer.models import ChangeType, CommitStyle, FileChange
 from smart_committer.ollama_service import OllamaService, _normalize_openai_base
 
@@ -161,3 +170,184 @@ def test_openai_retries_without_reasoning_effort_on_400():
     assert first_payload["reasoning_effort"] == "none"
     assert "reasoning_effort" not in second_payload
     assert "\n\n" not in first_payload.get("stop", [])
+
+
+def test_parse_fallback_endpoints_and_deduplication(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    monkeypatch.setenv("LLM_BASE_URL", "http://10.210.9.107:8000/v1")
+    monkeypatch.setenv("LLM_MODEL", "qwen38")
+    monkeypatch.setenv("LLM_API_KEY", "sk-test")
+    monkeypatch.setenv(
+        "LLM_FALLBACK_ENDPOINTS",
+        "http://10.210.9.107:8000/v1/|qwen38, "
+        "http://10.210.8.28:8080/v1|google/gemma-4-26B-A4B-it-qat-q4_0-gguf, "
+        "not-a-url|bad-model, "
+        "http://127.0.0.1:11434|qwen2.5:7b",
+    )
+
+    cfg = Config()
+    eps = cfg.endpoint_candidates
+    assert len(eps) == 3
+    assert eps[0].base_url == "http://10.210.9.107:8000/v1"
+    assert eps[0].model == "qwen38"
+    assert eps[1].base_url == "http://10.210.8.28:8080/v1"
+    assert eps[1].provider == "openai"
+    assert eps[1].api_key == "sk-test"
+    assert eps[2].base_url == "http://127.0.0.1:11434"
+    assert eps[2].provider == "ollama"
+    assert eps[2].api_key == ""
+
+    # Explicit CLI host/model override clears env fallbacks so tests hit the target server
+    cfg.override(llm_base_url="http://custom:8080/v1")
+    assert len(cfg.endpoint_candidates) == 1
+    assert cfg.endpoint_candidates[0].base_url == "http://custom:8080/v1"
+
+    assert parse_fallback_endpoints("") == []
+
+
+def test_env_precedence_skips_unrelated_cwd_dotenv(tmp_path: Path, monkeypatch):
+    fake_home = tmp_path / "home"
+    user_env = fake_home / ".smart-committer" / ".env"
+    user_env.parent.mkdir(parents=True)
+    fake_pkg_file = tmp_path / "repo" / "src" / "smart_committer" / "config.py"
+    fake_pkg_file.parent.mkdir(parents=True)
+    fake_pkg_file.write_text("", encoding="utf-8")
+    repo_env = tmp_path / "repo" / ".env"
+    other_project = tmp_path / "other_project"
+    other_project.mkdir()
+    cwd_env = other_project / ".env"
+    cwd_env.write_text(
+        "LLM_BASE_URL=http://wrong-project:8000/v1\n"
+        "LLM_MODEL=wrong-model\n"
+        "LLM_API_KEY=leaked-key\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(config_mod.Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(config_mod, "__file__", str(fake_pkg_file))
+    monkeypatch.chdir(other_project)
+
+    for var in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+    # Case 1: repo .env exists -> ignores unrelated cwd .env (no model override or key leak)
+    repo_env.write_text("LLM_BASE_URL=http://repo:8000/v1\nLLM_MODEL=repo-model\n", encoding="utf-8")
+    config_mod._load_env_layers()
+    assert config_mod.os.getenv("LLM_BASE_URL") == "http://repo:8000/v1"
+    assert config_mod.os.getenv("LLM_MODEL") == "repo-model"
+    assert config_mod.os.getenv("LLM_API_KEY") is None
+    assert config_mod.get_loaded_env_files() == [repo_env.resolve()]
+
+    # Case 2: user ~/.smart-committer/.env beats repo .env and still ignores cwd .env
+    for var in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    user_env.write_text("LLM_BASE_URL=http://user:8000/v1\nLLM_MODEL=user-model\n", encoding="utf-8")
+    config_mod._load_env_layers()
+    assert config_mod.os.getenv("LLM_BASE_URL") == "http://user:8000/v1"
+    assert config_mod.os.getenv("LLM_MODEL") == "user-model"
+    assert config_mod.get_loaded_env_files() == [user_env.resolve(), repo_env.resolve()]
+
+    # Case 3: explicit shell env var wins over both user and repo .env
+    monkeypatch.setenv("LLM_MODEL", "shell-model")
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    config_mod._load_env_layers()
+    assert config_mod.os.getenv("LLM_MODEL") == "shell-model"
+    assert config_mod.os.getenv("LLM_BASE_URL") == "http://user:8000/v1"
+
+    # Case 4: neither user nor repo .env exists -> cwd .env still works for standalone installs
+    user_env.unlink()
+    repo_env.unlink()
+    for var in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    config_mod._load_env_layers()
+    assert config_mod.os.getenv("LLM_BASE_URL") == "http://wrong-project:8000/v1"
+    assert config_mod.os.getenv("LLM_MODEL") == "wrong-model"
+    assert config_mod.get_loaded_env_files() == [cwd_env.resolve()]
+
+
+def test_select_healthy_endpoint_failover_and_mismatch():
+    ep1 = LLMEndpoint("http://dead:8000/v1", "qwen38", provider="openai")
+    ep2 = LLMEndpoint("http://mismatch:8080/v1", "expected-model", provider="openai")
+    ep3 = LLMEndpoint("http://good:8080/v1", "gemma-4", provider="openai")
+
+    def fake_health(host, provider="auto", api_key="", timeout=10.0):
+        if host == ep1.base_url:
+            raise RuntimeError("connection refused")
+        if host == ep2.base_url:
+            return ["other-model"]
+        return ["gemma-4"]
+
+    with patch.object(OllamaService, "health_check", side_effect=fake_health):
+        selected, models, skipped = OllamaService.select_healthy_endpoint(
+            [ep1, ep2, ep3], timeout=2.0
+        )
+        assert selected == ep3
+        assert models == ["gemma-4"]
+        assert len(skipped) == 2
+
+        # When none match their advertised model, pick the first reachable mismatch
+        fallback, fb_models, fb_skipped = OllamaService.select_healthy_endpoint(
+            [ep1, ep2], timeout=2.0
+        )
+        assert fallback == ep2
+        assert fb_models == ["other-model"]
+        assert len(fb_skipped) == 1
+
+        # When all endpoints are unreachable, raise RuntimeError with details
+        with pytest.raises(RuntimeError, match="All configured LLM endpoints are unreachable"):
+            OllamaService.select_healthy_endpoint([ep1], timeout=2.0)
+
+
+def test_select_healthy_endpoint_fills_empty_model():
+    ep = LLMEndpoint("http://auto:8080/v1", "", provider="openai")
+    with patch.object(OllamaService, "health_check", return_value=["served-model"]):
+        selected, models, skipped = OllamaService.select_healthy_endpoint([ep], timeout=2.0)
+        assert selected.model == "served-model"
+        assert models == ["served-model"]
+        assert skipped == []
+
+
+def test_runtime_failover_promotes_healthy_fallback():
+    fb1 = LLMEndpoint("http://backup-1:8080/v1", "gemma-4", provider="openai")
+    fb2 = LLMEndpoint("http://backup-2:8080/v1", "qwen-backup", provider="openai")
+    service = OllamaService(
+        "qwen38",
+        "http://primary:8000/v1",
+        provider="openai",
+        fallback_endpoints=[fb1, fb2],
+    )
+
+    fail_resp = MagicMock()
+    fail_resp.status_code = 503
+    fail_resp.raise_for_status.side_effect = RuntimeError("503 unavailable")
+
+    empty_resp = MagicMock()
+    empty_resp.status_code = 200
+    empty_resp.raise_for_status.return_value = None
+    empty_resp.json.return_value = {"choices": [{"message": {"content": ""}}]}
+
+    ok_resp = MagicMock()
+    ok_resp.status_code = 200
+    ok_resp.raise_for_status.return_value = None
+    ok_resp.json.return_value = {
+        "choices": [{"message": {"content": "fix(config): handle endpoint failover"}}]
+    }
+
+    mock_client = MagicMock()
+    mock_client.post.side_effect = [fail_resp, empty_resp, ok_resp]
+    service._thread_local.http_client = mock_client
+
+    change = FileChange(
+        path="src/config.py",
+        status="M",
+        change_type=ChangeType.MODIFIED,
+        content_preview="+ parse_fallback_endpoints()",
+    )
+    msg = service.generate_message(change)
+    assert msg == "fix(config): handle endpoint failover"
+    assert service.host == "http://backup-2:8080/v1"
+    assert service.model == "qwen-backup"
+
+    # Subsequent failure across all endpoints returns static commit fallback
+    mock_client.post.side_effect = RuntimeError("all down")
+    assert service.generate_message(change) == "chore: update config.py"
