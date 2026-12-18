@@ -164,20 +164,28 @@ curl http://localhost:8000/api/v1/health
 
 ## Configuration (Ollama & OpenAI `/v1` Endpoints)
 
-Create a `.env` file in your project directory or in `~/.smart-committer/.env` (global user config, automatically loaded regardless of which directory you run `smc` from).
+Create your global configuration in `~/.smart-committer/.env` (or in the `smart-committer` repo root `.env` when installed in editable mode). Configuration precedence (highest to lowest) is:
 
-### Example 1: OpenAI-Compatible Server (`llama.cpp`, `vLLM`, `LM Studio`, `LocalAI`)
+1. Explicit CLI flags (`--base-url`, `--model`, `--provider`, `--api-key`)
+2. Explicit shell environment variables
+3. `~/.smart-committer/.env`
+4. `<smart-committer-repo>/.env` (editable installs only)
+5. Current directory / parent `.env` — only used when neither (3) nor (4) exists, so running `smc` inside another project won't accidentally inherit that project's `.env` or API keys.
+
+### Example 1: OpenAI-Compatible Server with Failover (`llama.cpp`, `vLLM`, `LM Studio`, `LocalAI`)
 
 ```env
 LLM_PROVIDER=openai
-LLM_BASE_URL=http://10.210.8.154:8080/v1
+LLM_BASE_URL=http://10.210.8.28:8080/v1
 LLM_MODEL=Gemma-4-26B-A4B
+LLM_FALLBACK_ENDPOINTS=http://10.210.8.27:8080/v1|backup-model,http://127.0.0.1:11434|qwen2.5:7b
+LLM_HEALTH_TIMEOUT=5
 LLM_API_KEY=
 LLM_TIMEOUT=120
 LLM_MAX_TOKENS=512
 ```
 
-> Note: Legacy `OLLAMA_HOST=http://10.210.8.154:8080/v1` and `OLLAMA_MODEL=Gemma-4-26B-A4B` are also automatically detected as OpenAI-compatible when the URL contains `/v1` and `LLM_PROVIDER=auto`.
+> Note: Legacy `OLLAMA_HOST=http://10.210.8.28:8080/v1` and `OLLAMA_MODEL=Gemma-4-26B-A4B` are also automatically detected as OpenAI-compatible when the URL contains `/v1` and `LLM_PROVIDER=auto`.
 
 ### Example 2: Local Ollama Daemon
 
@@ -195,6 +203,8 @@ LLM_MODEL=qwen2.5:7b
 | `LLM_BASE_URL` | `http://localhost:11434` | LLM endpoint URL (`OPENAI_BASE_URL` and `OLLAMA_HOST` also supported) |
 | `LLM_MODEL` | `qwen2.5:7b` | Model ID or name (`OPENAI_MODEL` and `OLLAMA_MODEL` also supported) |
 | `LLM_API_KEY` | *(empty)* | Optional Bearer token (`OPENAI_API_KEY` also supported) |
+| `LLM_FALLBACK_ENDPOINTS` | *(empty)* | Optional comma-separated failover list (`url\|model,url\|model,...`) |
+| `LLM_HEALTH_TIMEOUT` | `5` | Connect/health-check timeout in seconds per endpoint during failover |
 | `LLM_TIMEOUT` | `120` | HTTP request timeout in seconds |
 | `LLM_MAX_TOKENS` | `512` | Max generation tokens to prevent mid-sentence cutoffs |
 | `SMART_COMMITTER_MODE` | `single` | Default commit mode (`single`, `all`, `grouped`) |
